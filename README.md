@@ -61,18 +61,6 @@ Source the Vitis and XRT setup scripts before building. If TAPA is not already
 on `PATH`, set `TAPA_ROOT` to the installation prefix that contains `bin/tapa`.
 The platform name may be replaced by an `.xpfm` path through `PLATFORM`.
 
-## Quick start
-
-```bash
-make help
-make host
-make dry-run MATRIX=data/sample.mtx
-```
-
-The dry run exercises matrix loading, row analysis, route selection, and HBM
-packing without programming an FPGA. Results are written to
-`build/results.csv`.
-
 ## C++ simulation
 
 ```bash
