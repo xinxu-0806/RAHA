@@ -74,17 +74,28 @@ static uint64_t real_fragment_products(uint32_t route) {
 	return (route & ~kScalableCapacityLock) >> kRouteModeBits;
 }
 
-static uint64_t real_fragment_word_upper(uint32_t route, uint64_t geometry) {
+static uint64_t real_fragment_word_upper(uint32_t route, uint64_t geometry,
+		uint64_t heavy_threshold = std::numeric_limits<uint64_t>::max()) {
 	const uint64_t span = geometry >> 32;
-	const uint64_t nnz = std::min(real_fragment_products(route), span);
-	uint64_t words = (nnz + 7) / 8;
+	const uint64_t products = real_fragment_products(route);
+	const uint64_t nnz = std::min(products, span);
+	uint64_t merge_words = (nnz + 7) / 8;
+	// The heavy tree accepts four-item source vectors. Internal row/segment
+	// boundaries can leave a valid output bundle less than eight-wide, so the
+	// fully packed ceil(nnz/8) estimate is not a safe HBM capacity bound.
+	if (products >= heavy_threshold)
+		merge_words = std::max<uint64_t>(merge_words, (nnz + 3) / 4);
+	// DENSE emits one compact packet for every nonempty eight-column group.
+	// Sparse columns need not share a group, so ceil(nnz / 8) is not an upper
+	// bound on its packet count; min(nnz, ceil(span / 8)) is.
+	uint64_t dense_words = std::min(nnz, (span + 7) / 8);
 	// Capacity slicing happens before a requested global mode is applied.
 	// Account for the worst legal implementation here: a >32K fragment can be
 	// promoted from MERGE to wide DENSE, whose two physical packetizers may each
 	// finish with a partial 512-bit word.
 	if (span > 32768 && nnz != 0)
-		++words;  // the two 32K physical packetizers may both end partially full
-	return words;
+		++dense_words;
+	return std::max(merge_words, dense_words);
 }
 
 static void real_append_task(RealFragmentBatch* output, uint64_t low,
@@ -221,7 +232,8 @@ static RealFragmentBatch real_expand_rpc1(DimSuperbatch* source) {
 }
 
 static RealFragmentBatch real_slice(const RealFragmentBatch& source,
-		size_t begin, size_t end) {
+		size_t begin, size_t end,
+		uint64_t heavy_threshold = std::numeric_limits<uint64_t>::max()) {
 	if (begin >= end || end > source.logical_row.size())
 		throw std::runtime_error("invalid real fragment slice");
 	RealFragmentBatch output;
@@ -241,7 +253,8 @@ static RealFragmentBatch real_slice(const RealFragmentBatch& source,
 		output.logical_row.push_back(source.logical_row[fragment]);
 		output.products += real_fragment_products(source.base_route[fragment]);
 		const uint64_t words = real_fragment_word_upper(
-			source.base_route[fragment], source.geometry[fragment]);
+			source.base_route[fragment], source.geometry[fragment],
+			heavy_threshold);
 		output.packet_words_upper += words;
 		output.metadata_records_upper += words + 2;
 	}
@@ -303,14 +316,32 @@ static void real_debug_dump_fragment_tail(const RealFragmentBatch& batch) {
 			for (id_t task = task_begin; task < task_end; ++task) {
 				const uint64_t low = real_task_low(batch.tasks, task);
 				const uint64_t high = real_task_high(batch.tasks, task);
+				const unsigned shard = (low >> 56) & 7U;
+				const id_t offset = static_cast<id_t>(low);
+				const id_t items = (low >> 32) & 0xffffffU;
 				std::cout << "FRAGMENT_TASK fragment=" << fragment
 					<< " local_task=" << (task - task_begin)
-					<< " shard=" << ((low >> 56) & 7U)
-					<< " offset=" << static_cast<uint32_t>(low)
-					<< " items=" << ((low >> 32) & 0xffffffU)
+					<< " shard=" << shard
+					<< " offset=" << offset
+					<< " items=" << items
 					<< " packed_route=" << ((low >> 59) & 7U)
 					<< " row_last=" << ((low >> 63) & 1U)
+					<< " source_row=" << static_cast<uint32_t>(high)
+					<< " scale_bits=" << static_cast<uint32_t>(high >> 32)
 					<< " high=" << high << '\n';
+				if (std::getenv("ADAPT_DEBUG_DUMP_FRAGMENT_DATA") != nullptr) {
+					const std::vector<Beat512>& bank = batch.B->at(shard);
+					for (id_t position = 0; position < items; ++position) {
+						const uint64_t numerical
+							= bank.at(offset + (position >> 3)).lane[position & 7U];
+						std::cout << "FRAGMENT_ITEM fragment=" << fragment
+							<< " local_task=" << (task - task_begin)
+							<< " position=" << position
+							<< " column=" << static_cast<uint32_t>(numerical)
+							<< " value_bits="
+							<< static_cast<uint32_t>(numerical >> 32) << '\n';
+					}
+				}
 			}
 		}
 	}
@@ -420,16 +451,18 @@ static void real_debug_round_robin_tasks(RealFragmentBatch* batch) {
 }
 
 static std::vector<RealFragmentBatch> real_capacity_slices(
-		const RealFragmentBatch& source) {
+		const RealFragmentBatch& source, uint64_t heavy_threshold) {
 	const uint64_t max_words = kRealTargetBankBytes / sizeof(Beat512);
 	std::vector<RealFragmentBatch> result;
 	size_t begin = 0;
 	uint64_t words = 0;
 	for (size_t fragment = 0; fragment < source.logical_row.size(); ++fragment) {
 		const uint64_t next = real_fragment_word_upper(
-			source.base_route[fragment], source.geometry[fragment]);
+			source.base_route[fragment], source.geometry[fragment],
+			heavy_threshold);
 		if (fragment != begin && words + next > max_words) {
-			result.push_back(real_slice(source, begin, fragment));
+			result.push_back(real_slice(
+				source, begin, fragment, heavy_threshold));
 			begin = fragment;
 			words = 0;
 		}
@@ -438,7 +471,8 @@ static std::vector<RealFragmentBatch> real_capacity_slices(
 		words += next;
 	}
 	if (begin < source.logical_row.size())
-		result.push_back(real_slice(source, begin, source.logical_row.size()));
+		result.push_back(real_slice(
+			source, begin, source.logical_row.size(), heavy_threshold));
 	return result;
 }
 
@@ -471,7 +505,7 @@ static std::vector<RealMode> real_requested_modes() {
 // production launch path.  Aggregate capacities alone can hide one hot HBM
 // shard or one pathological fragment, so report both maxima explicitly.
 static void real_print_dry_run_diagnostics(const RealFragmentBatch& batch,
-		unsigned batch_index) {
+		unsigned batch_index, uint64_t heavy_threshold) {
 	const auto embedded_commands = real_build_embedded_shard_commands(batch);
 	uint64_t b_total_words = 0, b_max_words = 0;
 	uint64_t command_total_words = 0, command_max_words = 0;
@@ -512,7 +546,7 @@ static void real_print_dry_run_diagnostics(const RealFragmentBatch& batch,
 			real_fragment_products(batch.base_route[fragment]));
 		max_words = std::max<uint64_t>(max_words,
 			real_fragment_word_upper(batch.base_route[fragment],
-				batch.geometry[fragment]));
+				batch.geometry[fragment], heavy_threshold));
 		max_tasks = std::max<id_t>(max_tasks,
 			batch.row_task_ptr[fragment + 1] - batch.row_task_ptr[fragment]);
 	}
@@ -559,25 +593,44 @@ static std::vector<uint32_t> real_routes_for_mode(
 	return routes;
 }
 
-static bool real_column_in_batch(const RealFragmentBatch& batch,
-		id_t row, id_t column) {
+using RealColumnRanges
+	= std::map<id_t, std::vector<std::pair<uint64_t, uint64_t> > >;
+
+static RealColumnRanges real_index_column_ranges(
+		const RealFragmentBatch& batch) {
+	RealColumnRanges ranges;
 	for (size_t fragment = 0; fragment < batch.logical_row.size(); ++fragment) {
-		if (batch.logical_row[fragment] != row) continue;
 		const uint64_t base = static_cast<uint32_t>(batch.geometry[fragment]);
 		const uint64_t span = batch.geometry[fragment] >> 32;
-		if (column >= base && uint64_t(column) < base + span) return true;
+		ranges[batch.logical_row[fragment]].push_back({base, base + span});
 	}
+	return ranges;
+}
+
+static bool real_column_in_ranges(const RealColumnRanges& ranges,
+		id_t row, id_t column) {
+	const auto row_ranges = ranges.find(row);
+	if (row_ranges == ranges.end()) return false;
+	for (const auto& range : row_ranges->second)
+		if (uint64_t(column) >= range.first
+				&& uint64_t(column) < range.second)
+			return true;
 	return false;
 }
 
 static uint64_t real_verify(const Csr& matrix,
 		const RealFragmentBatch& batch, const RealDecodedOutput& observed) {
+	const RealColumnRanges column_ranges = real_index_column_ranges(batch);
 	std::vector<id_t> rows = batch.logical_row;
 	std::sort(rows.begin(), rows.end());
 	rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
 	constexpr uint64_t kExactProducts = 10000000;
 	constexpr size_t kSampleRows = 512;
-	if (batch.products > kExactProducts && rows.size() > kSampleRows) {
+	const bool verify_all_rows
+		= std::getenv("ADAPT_VERIFY_ALL_ROWS") != nullptr
+		&& lower(std::getenv("ADAPT_VERIFY_ALL_ROWS")) != "0";
+	if (!verify_all_rows && batch.products > kExactProducts
+			&& rows.size() > kSampleRows) {
 		std::vector<id_t> sample;
 		for (size_t index = 0; index < kSampleRows; ++index)
 			sample.push_back(rows[index * (rows.size() - 1) / (kSampleRows - 1)]);
@@ -592,7 +645,7 @@ static uint64_t real_verify(const Csr& matrix,
 			const id_t k = matrix.col[at];
 			for (id_t bt = matrix.rowptr[k]; bt < matrix.rowptr[k + 1]; ++bt) {
 				const id_t col = matrix.col[bt];
-				if (!real_column_in_batch(batch, row, col)) continue;
+				if (!real_column_in_ranges(column_ranges, row, col)) continue;
 				const double product = static_cast<double>(matrix.val[at])
 					* static_cast<double>(matrix.val[bt]);
 				Accum& value = expected[col];
@@ -629,11 +682,22 @@ static uint64_t real_verify(const Csr& matrix,
 				: std::numeric_limits<double>::infinity();
 			const double tolerance = std::max(
 				1.0e-4 + 2.0e-4 * std::fabs(expected_value), gamma * abs_sum);
-			if (!std::isfinite(actual_value)
-					|| std::fabs(actual_value - expected_value) > tolerance)
-				throw std::runtime_error("real unified value mismatch row="
-					+ std::to_string(row) + " col="
-					+ std::to_string(std::min(want_col, got_col)));
+			const double delta = actual_value - expected_value;
+			if (!std::isfinite(actual_value) || std::fabs(delta) > tolerance) {
+				std::ostringstream message;
+				message << std::setprecision(17)
+					<< "real unified value mismatch row=" << row
+					<< " col=" << std::min(want_col, got_col)
+					<< " expected_present=" << (want_col <= got_col)
+					<< " actual_present=" << (got_col <= want_col)
+					<< " expected=" << expected_value
+					<< " actual=" << actual_value
+					<< " delta=" << delta
+					<< " tolerance=" << tolerance
+					<< " abs_sum=" << abs_sum
+					<< " terms=" << terms;
+				throw std::runtime_error(message.str());
+			}
 			if (want_col <= got_col) ++want;
 			if (got_col <= want_col) ++got;
 		}
@@ -648,6 +712,7 @@ static RealDecodedOutput real_decode_output(
 		const std::vector<id_t>& meta_stats,
 		const std::vector<uint64_t>& completions,
 		const std::vector<id_t>& completion_stats) {
+	const RealColumnRanges column_ranges = real_index_column_ranges(batch);
 	std::map<id_t, uint64_t> expected_eors;
 	std::map<id_t, uint64_t> expected_completions;
 	std::map<id_t, uint32_t> expected_record_route;
@@ -678,8 +743,20 @@ static RealDecodedOutput real_decode_output(
 			const unsigned error = (high >> 14) & 3U;
 			const unsigned port = (high >> 16) & 3U;
 			if (!expected_record_route.count(row)
-					|| expected_record_route[row] != route || error != 0 || port > 3)
-				throw std::runtime_error("real unified malformed metadata record");
+					|| expected_record_route[row] != route || error != 0 || port > 3) {
+				const unsigned expected_route = expected_record_route.count(row)
+					? expected_record_route.at(row) : 99;
+				throw std::runtime_error("real unified malformed metadata record"
+					+ std::string(" word=") + std::to_string(word)
+					+ " slot=" + std::to_string(slot)
+					+ " row=" + std::to_string(row)
+					+ " route=" + std::to_string(route)
+					+ " expected_route=" + std::to_string(expected_route)
+					+ " error=" + std::to_string(error)
+					+ " port=" + std::to_string(port)
+					+ " low=" + std::to_string(low)
+					+ " high=" + std::to_string(high));
+			}
 			if (valid != 0) {
 				if (consumed[port] >= static_cast<uint64_t>(port_stats[port][0]))
 					throw std::runtime_error("real unified data/meta cursor mismatch");
@@ -687,7 +764,7 @@ static RealDecodedOutput real_decode_output(
 				for (unsigned lane = 0; lane < valid; ++lane) {
 					const uint64_t item = packet.lane[lane];
 					const id_t col = static_cast<id_t>(item);
-					if (!real_column_in_batch(batch, row, col))
+					if (!real_column_in_ranges(column_ranges, row, col))
 						throw std::runtime_error("real unified column outside fragment");
 					uint32_t bits = static_cast<uint32_t>(item >> 32);
 					float value;
@@ -845,17 +922,55 @@ static void real_execute_batch(const Csr& matrix,
 				meta_stats_bo, completion_stats_bo, scheduler_stats_bo,
 				dense_stats_bo, heavy_stats_bo);
 		};
+		// Keep production runs blocking by default, but allow a board diagnostic
+		// to distinguish an unfinished dataflow from an ERT completion/interrupt
+		// problem.  The register read requires the kernel to be opened exclusively
+		// (selected below whenever this environment variable is present).
+		const auto wait_for_run = [&](xrt::run& run, const char* phase) {
+			const char* timeout_text = std::getenv("ADAPT_DEBUG_RUN_TIMEOUT_MS");
+			if (timeout_text == nullptr) {
+				run.wait();
+				return;
+			}
+			const unsigned long timeout_ms = std::stoul(timeout_text);
+			if (timeout_ms == 0)
+				throw std::runtime_error(
+					"ADAPT_DEBUG_RUN_TIMEOUT_MS must be positive");
+			const ert_cmd_state state = run.wait(
+				std::chrono::milliseconds(timeout_ms));
+			std::cout << "[HOST] batch=" << batch_index << " mode="
+				<< total.name << " phase=" << phase << " ert_state="
+				<< static_cast<unsigned>(state) << std::endl;
+			if (state == ERT_CMD_STATE_TIMEOUT) {
+				const uint32_t ap_ctrl = kernel.read_register(0);
+				std::cout << "[HOST] timeout ap_ctrl=0x" << std::hex
+					<< ap_ctrl << std::dec
+					<< " bits(start,done,idle,ready)=("
+					<< ((ap_ctrl >> 0) & 1U) << ','
+					<< ((ap_ctrl >> 1) & 1U) << ','
+					<< ((ap_ctrl >> 2) & 1U) << ','
+					<< ((ap_ctrl >> 3) & 1U) << ')' << std::endl;
+				const ert_cmd_state abort_state = run.abort();
+				throw std::runtime_error("kernel timeout; ERT state="
+					+ std::to_string(static_cast<unsigned>(state))
+					+ " abort_state="
+					+ std::to_string(static_cast<unsigned>(abort_state)));
+			}
+			if (state != ERT_CMD_STATE_COMPLETED)
+				throw std::runtime_error("kernel completed with ERT state="
+					+ std::to_string(static_cast<unsigned>(state)));
+		};
 		std::cout << "[HOST] batch=" << batch_index << " mode=" << total.name
 			<< " warmup launch" << std::endl;
 		auto warmup = launch();
-		warmup.wait();
+		wait_for_run(warmup, "warmup");
 		std::cout << "[HOST] batch=" << batch_index << " mode=" << total.name
 			<< " warmup complete" << std::endl;
 		std::vector<double> batch_samples(reps);
 		for (unsigned rep = 0; rep < reps; ++rep) {
 			const auto begin = Clock::now();
 			auto run = launch();
-			run.wait();
+			wait_for_run(run, "measured");
 			batch_samples[rep] = std::chrono::duration<double, std::milli>(
 				Clock::now() - begin).count();
 			total.kernel_samples_ms[rep] += batch_samples[rep];
@@ -873,27 +988,80 @@ static void real_execute_batch(const Csr& matrix,
 			std::memcpy(port_stats[port].data(), port_stats_bo[port].map<void*>(),
 				4 * sizeof(id_t));
 			if (port_stats[port][3] != 0
-					|| port_stats[port][0] > data_capacity)
+					|| port_stats[port][0] > data_capacity) {
+				std::cerr << "real_unified_output_port_overflow"
+					<< " batch=" << batch_index << " port=" << port
+					<< " capacity=" << data_capacity << " stats=("
+					<< port_stats[port][0] << ',' << port_stats[port][1]
+					<< ',' << port_stats[port][2] << ','
+					<< port_stats[port][3] << ")" << std::endl;
 				throw std::runtime_error("real unified output port overflow");
+			}
 			if (port_stats[port][0] != 0)
 				output_bo[port].sync(XCL_BO_SYNC_BO_FROM_DEVICE,
 					uint64_t(port_stats[port][0]) * sizeof(Beat512), 0);
 		}
 		std::vector<id_t> meta_stats(4), completion_stats(2), scheduler_stats(16);
+		std::vector<id_t> dense_stats(12), heavy_stats(8);
 		std::memcpy(meta_stats.data(), meta_stats_bo.map<void*>(),
 			meta_stats.size() * sizeof(id_t));
 		std::memcpy(completion_stats.data(), completion_stats_bo.map<void*>(),
 			completion_stats.size() * sizeof(id_t));
 		std::memcpy(scheduler_stats.data(), scheduler_stats_bo.map<void*>(),
 			scheduler_stats.size() * sizeof(id_t));
-		if (meta_stats[3] != 0
+		std::memcpy(dense_stats.data(), dense_stats_bo.map<void*>(),
+			dense_stats.size() * sizeof(id_t));
+		std::memcpy(heavy_stats.data(), heavy_stats_bo.map<void*>(),
+			heavy_stats.size() * sizeof(id_t));
+		if (std::getenv("ADAPT_DEBUG_DUMP_STATS") != nullptr) {
+			auto print_vector = [](const char* name,
+					const std::vector<id_t>& values) {
+				std::cout << ' ' << name << "=(";
+				for (size_t index = 0; index < values.size(); ++index) {
+					if (index != 0) std::cout << ',';
+					std::cout << values[index];
+				}
+				std::cout << ')';
+			};
+			std::cout << "REAL_HW_STATS batch=" << batch_index
+				<< " mode=" << total.name;
+			print_vector("scheduler", scheduler_stats);
+			print_vector("dense", dense_stats);
+			print_vector("heavy", heavy_stats);
+			std::cout << std::endl;
+		}
+		const bool statistics_invalid = meta_stats[3] != 0
 				|| (completion_stats[1] != 0
 					&& completion_stats[1] != kCompletionTraceDisabled)
 				|| meta_stats[0] > meta_capacity
 				|| completion_stats[0] > completion_capacity
 				|| scheduler_stats[0] != fragments
-				|| scheduler_stats[1] != fragments || scheduler_stats[13] != 0)
+				|| scheduler_stats[1] != fragments || scheduler_stats[13] != 0;
+		if (statistics_invalid) {
+			std::cerr << "real_unified_statistics_failure"
+				<< " fragments=" << fragments
+				<< " data_capacity=" << data_capacity
+				<< " meta_capacity=" << meta_capacity
+				<< " completion_capacity=" << completion_capacity
+				<< " port_stats=";
+			for (unsigned port = 0; port < 4; ++port) {
+				if (port != 0) std::cerr << ';';
+				std::cerr << '(' << port_stats[port][0] << ','
+					<< port_stats[port][1] << ',' << port_stats[port][2]
+					<< ',' << port_stats[port][3] << ')';
+			}
+			std::cerr << " meta_stats=(" << meta_stats[0] << ','
+				<< meta_stats[1] << ',' << meta_stats[2] << ','
+				<< meta_stats[3] << ") completion_stats=("
+				<< completion_stats[0] << ',' << completion_stats[1]
+				<< ") scheduler_stats=(";
+			for (unsigned index = 0; index < scheduler_stats.size(); ++index) {
+				if (index != 0) std::cerr << ',';
+				std::cerr << scheduler_stats[index];
+			}
+			std::cerr << ")" << std::endl;
 			throw std::runtime_error("real unified scheduler/metadata failure");
+		}
 		if (meta_stats[0] != 0)
 			metadata_bo.sync(XCL_BO_SYNC_BO_FROM_DEVICE,
 				uint64_t(meta_stats[0]) * sizeof(Beat512), 0);
@@ -942,7 +1110,11 @@ static void real_execute_batch(const Csr& matrix,
 
 }  // namespace
 
-int main(int argc, char** argv) {
+#ifndef ADAPT_UNIFIED_REAL_HOST_MAIN
+#define ADAPT_UNIFIED_REAL_HOST_MAIN main
+#endif
+
+int ADAPT_UNIFIED_REAL_HOST_MAIN(int argc, char** argv) {
 	try {
 		if (argc < 5 || argc > 6) {
 			std::cerr << "usage: " << argv[0]
@@ -989,18 +1161,39 @@ int main(int argc, char** argv) {
 			std::cout << "[HOST] kernel open begin: "
 				<< "adaptive_hbm_unified_real_hbm_tapa:{real_1}"
 				<< std::endl;
+			const xrt::kernel::cu_access_mode access_mode
+				= std::getenv("ADAPT_DEBUG_RUN_TIMEOUT_MS") == nullptr
+				? xrt::kernel::cu_access_mode::shared
+				: xrt::kernel::cu_access_mode::exclusive;
 			kernel = std::make_unique<xrt::kernel>(*device, uuid,
 				"adaptive_hbm_unified_real_hbm_tapa:"
 				"{real_1}",
-				xrt::kernel::cu_access_mode::shared);
+				access_mode);
 			std::cout << "[HOST] kernel open complete" << std::endl;
 		}
 
 		std::vector<std::pair<id_t, id_t> > pending
 			= dim_make_rowmajor_ranges(matrix, index);
 		std::reverse(pending.begin(), pending.end());
+		unsigned long debug_max_batches
+			= std::numeric_limits<unsigned long>::max();
+		if (const char* text = std::getenv("ADAPT_DEBUG_MAX_BATCHES")) {
+			debug_max_batches = std::stoul(text);
+			if (debug_max_batches == 0)
+				throw std::runtime_error(
+					"ADAPT_DEBUG_MAX_BATCHES must be positive");
+			std::cout << "[HOST] debug max batches=" << debug_max_batches
+				<< std::endl;
+		}
 		unsigned batch_index = 0;
-		while (!pending.empty()) {
+		unsigned long debug_batch_index
+			= std::numeric_limits<unsigned long>::max();
+		if (const char* text = std::getenv("ADAPT_DEBUG_BATCH_INDEX")) {
+			debug_batch_index = std::stoul(text);
+			std::cout << "[HOST] debug batch index=" << debug_batch_index
+				<< std::endl;
+		}
+		while (!pending.empty() && batch_index < debug_max_batches) {
 			const auto range = pending.back();
 			pending.pop_back();
 			DimSuperbatch packed = dim_pack_rowmajor_range(matrix, index,
@@ -1015,7 +1208,14 @@ int main(int argc, char** argv) {
 			}
 			dim_validate_rpc1_batch(matrix, packed);
 			RealFragmentBatch expanded = real_expand_rpc1(&packed);
-			for (RealFragmentBatch& batch : real_capacity_slices(expanded)) {
+			for (RealFragmentBatch& batch
+					: real_capacity_slices(expanded, heavy_threshold)) {
+				if (debug_batch_index != std::numeric_limits<unsigned long>::max()
+						&& batch_index != debug_batch_index) {
+					++batch_index;
+					if (batch_index >= debug_max_batches) break;
+					continue;
+				}
 				// Execute an exact half-open physical-fragment range when isolating
 				// whether a failure follows one row's data or accumulated protocol
 				// state.  This is a diagnostic-only Host slice; the packed fragment
@@ -1032,7 +1232,7 @@ int main(int argc, char** argv) {
 					if (begin >= end || end > batch.logical_row.size())
 						throw std::runtime_error(
 							"ADAPT_DEBUG_FRAGMENT_RANGE is outside the batch");
-					batch = real_slice(batch, begin, end);
+					batch = real_slice(batch, begin, end, heavy_threshold);
 					std::cout << "[HOST] debug fragment range=" << begin
 						<< ':' << end << std::endl;
 				}
@@ -1045,7 +1245,8 @@ int main(int argc, char** argv) {
 					if (requested == 0)
 						throw std::runtime_error("ADAPT_DEBUG_MAX_FRAGMENTS must be positive");
 					if (requested < batch.logical_row.size()) {
-						batch = real_slice(batch, 0, requested);
+						batch = real_slice(
+							batch, 0, requested, heavy_threshold);
 						std::cout << "[HOST] debug fragment prefix=" << requested
 							<< std::endl;
 					}
@@ -1059,12 +1260,14 @@ int main(int argc, char** argv) {
 						<< " products=" << batch.products
 						<< " output_words_upper=" << batch.packet_words_upper
 						<< " PACKED\n";
-					real_print_dry_run_diagnostics(batch, batch_index);
+					real_print_dry_run_diagnostics(
+						batch, batch_index, heavy_threshold);
 				} else {
 					real_execute_batch(matrix, batch, *device, *kernel, reps,
 						batch_index, heavy_threshold, csv, &totals);
 				}
 				++batch_index;
+				if (batch_index >= debug_max_batches) break;
 			}
 		}
 		if (dry_run) {

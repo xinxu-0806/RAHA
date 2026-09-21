@@ -32,6 +32,13 @@ struct LightSelectorConfig {
 	double dense_min_compression = 8.0;
 	double sampled_dense_margin = 1.20;
 	double sampled_min_lower_bound = 0.50;
+	// Experimental Host-only safeguards for HLL-derived DENSE decisions.
+	// Defaults preserve the deployed lightweight selector exactly.
+	uint64_t sampled_dense_min_products = 0;
+	double sampled_compression_quantile = 0.50;
+	bool exact_refine_sampled_dense = false;
+	uint64_t exact_refine_max_products
+		= std::numeric_limits<uint64_t>::max();
 	double sample_rate = 0.03;
 	uint32_t max_sample_rows = 512;
 	uint32_t sample_min_avg_products = 64;
@@ -51,7 +58,21 @@ struct LightSelectorReport {
 	uint32_t sampled_rows = 0;
 	double sampled_compression = 0.0;
 	double dense_work_fraction = 0.0;
+	uint64_t exact_refine_entries = 0;
+	uint64_t exact_refine_distinct = 0;
+	uint32_t exact_refine_rows = 0;
 	bool used_sampling = false;
+};
+
+// Instrumentation for the exact symbolic-analysis experiment.  Unlike the
+// numerical reference path, this pass only visits structural column indices;
+// it performs no floating-point products, accumulation, or verification.
+struct ExactSelectorReport {
+	uint64_t cheap_edges = 0;
+	uint64_t symbolic_entries = 0;
+	uint64_t distinct_columns = 0;
+	uint32_t eligible_rows = 0;
+	double dense_work_fraction = 0.0;
 };
 
 struct LightRowFeature {
@@ -100,6 +121,15 @@ inline double median(std::vector<double> values) {
 	if ((values.size() & 1U) != 0) return upper;
 	std::nth_element(values.begin(), values.begin() + middle - 1, values.end());
 	return 0.5 * (values[middle - 1] + upper);
+}
+
+inline double quantile(std::vector<double> values, double requested) {
+	if (values.empty()) return 0.0;
+	const double clamped = std::max(0.0, std::min(1.0, requested));
+	const size_t index = static_cast<size_t>(
+		std::floor(clamped * static_cast<double>(values.size() - 1)));
+	std::nth_element(values.begin(), values.begin() + index, values.end());
+	return values[index];
 }
 
 }  // namespace light_selector_detail
@@ -210,13 +240,21 @@ inline Plan choose_light_plan(const std::vector<uint32_t>& rowptr,
 				++report.sampled_rows;
 			}
 			samples_left -= wanted;
-			sampled_bin_compression[bin] = median(std::move(compression));
+			sampled_bin_compression[bin]
+				= config.sampled_compression_quantile == 0.50
+				? median(std::move(compression))
+				: quantile(std::move(compression),
+					config.sampled_compression_quantile);
 		}
 		report.used_sampling = report.sampled_rows != 0;
 		if (report.sampled_rows != 0)
 			report.sampled_compression /= report.sampled_rows;
 	}
 
+	std::vector<uint32_t> refine_marker;
+	uint32_t refine_stamp = 0;
+	if (config.exact_refine_sampled_dense)
+		refine_marker.assign(column_count, 0);
 	Plan plan;
 	plan.route.resize(row_count, 0);
 	for (uint32_t row = 0; row < row_count; ++row) {
@@ -236,9 +274,35 @@ inline Plan choose_light_plan(const std::vector<uint32_t>& rowptr,
 		const double sampled_compression = sampled_bin_compression[feature.bin];
 		const bool confident_lower_bound =
 			feature.compression_lower_bound >= config.dense_min_compression;
-		const bool sampled_dense = sampled_compression
+		bool sampled_dense = sampled_compression
 				>= config.dense_min_compression * config.sampled_dense_margin
-			&& feature.compression_lower_bound >= config.sampled_min_lower_bound;
+			&& feature.compression_lower_bound >= config.sampled_min_lower_bound
+			&& feature.products >= config.sampled_dense_min_products;
+		if (sampled_dense && !confident_lower_bound
+				&& config.exact_refine_sampled_dense
+				&& feature.products <= config.exact_refine_max_products) {
+			if (++refine_stamp == 0) {
+				std::fill(refine_marker.begin(), refine_marker.end(), 0);
+				refine_stamp = 1;
+			}
+			uint32_t distinct = 0;
+			for (uint32_t pos = rowptr[row]; pos < rowptr[row + 1]; ++pos) {
+				const uint32_t b_row = columns[pos];
+				for (uint32_t at = rowptr[b_row]; at < rowptr[b_row + 1]; ++at) {
+					const uint32_t column = columns[at];
+					++report.exact_refine_entries;
+					if (refine_marker[column] != refine_stamp) {
+						refine_marker[column] = refine_stamp;
+						++distinct;
+					}
+				}
+			}
+			++report.exact_refine_rows;
+			report.exact_refine_distinct += distinct;
+			sampled_dense = static_cast<double>(feature.products)
+				/ std::max<uint32_t>(1, distinct)
+				>= config.dense_min_compression;
+		}
 		const bool dense_legal = config.allow_segmented_dense
 			|| (config.row_local_dense
 				? feature.span <= config.dense_capacity
@@ -295,6 +359,146 @@ inline Plan choose_light_plan(const std::vector<uint32_t>& rowptr,
 	} else {
 		plan.mode = plan.model_mode = MERGE_ONLY;
 		plan.decision_reason = "light-dense-region-too-small";
+	}
+	if (report_out != nullptr) *report_out = report;
+	return plan;
+}
+
+// Exact symbolic counterpart to choose_light_plan().  D_i is computed with a
+// timestamp marker array and the sole policy substitution is P_i / D_i for the
+// lightweight P_i / S_i lower bound plus stratified HLL estimate.  All route
+// thresholds, workspace legality checks, aligned-context batching rules, and
+// global work-fraction rules intentionally use the same configuration object.
+inline Plan choose_exact_plan(const std::vector<uint32_t>& rowptr,
+		const std::vector<uint32_t>& columns, uint32_t column_count,
+		const LightSelectorConfig& config = LightSelectorConfig(),
+		ExactSelectorReport* report_out = nullptr) {
+	const uint32_t row_count = static_cast<uint32_t>(rowptr.size() - 1);
+	std::vector<LightRowFeature> features(row_count);
+	std::vector<uint32_t> distinct(row_count, 0);
+	std::vector<uint32_t> marker(column_count, 0);
+	ExactSelectorReport report;
+
+	for (uint32_t row = 0; row < row_count; ++row) {
+		LightRowFeature& feature = features[row];
+		feature.runs = rowptr[row + 1] - rowptr[row];
+		uint32_t min_column = column_count;
+		uint32_t max_column = 0;
+		bool has_product = false;
+		uint32_t stamp = row + 1;
+		if (stamp == 0) {
+			std::fill(marker.begin(), marker.end(), 0);
+			stamp = 1;
+		}
+		for (uint32_t pos = rowptr[row]; pos < rowptr[row + 1]; ++pos) {
+			const uint32_t b_row = columns[pos];
+			const uint32_t begin = rowptr[b_row];
+			const uint32_t end = rowptr[b_row + 1];
+			const uint32_t length = end - begin;
+			feature.products += length;
+			feature.max_run = std::max(feature.max_run, length);
+			if (length != 0) {
+				min_column = std::min(min_column, columns[begin]);
+				max_column = std::max(max_column, columns[end - 1]);
+				has_product = true;
+			}
+			for (uint32_t at = begin; at < end; ++at) {
+				const uint32_t column = columns[at];
+				++report.symbolic_entries;
+				if (marker[column] != stamp) {
+					marker[column] = stamp;
+					++distinct[row];
+				}
+			}
+			++report.cheap_edges;
+		}
+		if (has_product) {
+			feature.min_column = min_column;
+			feature.max_column = max_column;
+			feature.span = max_column - min_column + 1;
+			feature.compression_lower_bound
+				= static_cast<double>(feature.products)
+				/ std::max<uint32_t>(1, distinct[row]);
+		}
+		report.distinct_columns += distinct[row];
+		const bool dense_legal = config.allow_segmented_dense
+			|| (config.row_local_dense
+				? feature.span <= config.dense_capacity
+				: column_count <= config.dense_capacity);
+		if (dense_legal && feature.runs >= config.dense_min_runs
+				&& feature.products >= config.dense_min_products)
+			++report.eligible_rows;
+	}
+
+	Plan plan;
+	plan.route.resize(row_count, 0);
+	for (uint32_t row = 0; row < row_count; ++row) {
+		const LightRowFeature& feature = features[row];
+		if (feature.products == 0 || feature.runs == 0) {
+			plan.route[row] = 0;
+			++plan.empty_rows;
+			continue;
+		}
+		if (feature.runs == 1) {
+			plan.route[row] = 1;
+			++plan.direct_rows;
+			continue;
+		}
+		++plan.multi_rows;
+		plan.multi_products += feature.products;
+		const bool dense_legal = config.allow_segmented_dense
+			|| (config.row_local_dense
+				? feature.span <= config.dense_capacity
+				: column_count <= config.dense_capacity);
+		const bool use_dense = dense_legal
+			&& feature.runs >= config.dense_min_runs
+			&& feature.products >= config.dense_min_products
+			&& feature.compression_lower_bound
+				>= config.dense_min_compression;
+		plan.route[row] = use_dense ? 3 : 2;
+		if (use_dense) {
+			++plan.dense_rows;
+			plan.dense_products += feature.products;
+		} else {
+			++plan.merge_rows;
+			plan.merge_products += feature.products;
+		}
+	}
+
+	if (config.min_dense_batch_rows > 1) {
+		for (uint32_t row = 0; row < row_count; ++row) {
+			if (plan.route[row] != 3) continue;
+			const uint32_t partner = row ^ 1U;
+			const bool aligned_pair = partner < row_count
+				&& plan.route[partner] == 3;
+			if (!aligned_pair
+					&& features[row].products
+						< config.dense_single_row_products) {
+				plan.route[row] = 2;
+				--plan.dense_rows;
+				++plan.merge_rows;
+				plan.dense_products -= features[row].products;
+				plan.merge_products += features[row].products;
+			}
+		}
+	}
+
+	const uint64_t routed_products = plan.merge_products + plan.dense_products;
+	report.dense_work_fraction = routed_products == 0 ? 0.0
+		: static_cast<double>(plan.dense_products) / routed_products;
+	if (plan.dense_rows == 0) {
+		plan.mode = plan.model_mode = MERGE_ONLY;
+		plan.decision_reason = "exact-no-dense-region";
+	} else if (plan.merge_rows == 0
+			|| report.dense_work_fraction >= config.dense_only_work) {
+		plan.mode = plan.model_mode = DENSE_ONLY;
+		plan.decision_reason = "exact-dense-work-dominant";
+	} else if (report.dense_work_fraction >= config.min_adaptive_dense_work) {
+		plan.mode = plan.model_mode = ADAPTIVE;
+		plan.decision_reason = "exact-two-regimes-have-material-work";
+	} else {
+		plan.mode = plan.model_mode = MERGE_ONLY;
+		plan.decision_reason = "exact-dense-region-too-small";
 	}
 	if (report_out != nullptr) *report_out = report;
 	return plan;

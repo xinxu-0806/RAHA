@@ -271,10 +271,14 @@ void merge15_exit_packetize(tapa::istream<MergeToken>& input,
 		const ap_uint<32> fp32 = token.range(47, 16);
 		const ap_uint<33> global_column
 			= (ap_uint<33>)active_base + token.range(15, 0);
-		if (!fp32_nonzero(fp32) || global_column[32]) {
+		if (global_column[32]) {
 			if (row_error == 0) row_error = 3;
 			continue;
 		}
+		// Cancellation and FP32 underflow can legitimately produce +/-0.  The
+		// DENSE path already omits those sparse entries without flagging a row;
+		// MERGE must use the same representation rather than report corruption.
+		if (!fp32_nonzero(fp32)) continue;
 		ap_uint<64> item = 0;
 		item.range(31, 0) = global_column.range(31, 0);
 		item.range(63, 32) = fp32;
@@ -308,28 +312,27 @@ void merge15_bundle_mux4(tapa::istream<PacketBundle>& input0,
 		tapa::istream<PacketBundle>& input2,
 		tapa::istream<PacketBundle>& input3,
 		tapa::ostream<PacketBundle>& output) {
-	PacketBundle held[4] = {};
-	bool valid[4] = {};
-	bool ended[4] = {};
-#pragma HLS ARRAY_PARTITION variable=held complete
-#pragma HLS ARRAY_PARTITION variable=valid complete
-#pragma HLS ARRAY_PARTITION variable=ended complete
-	ap_uint<2> turn = 0;
-	while (!(ended[0] && ended[1] && ended[2] && ended[3]
-			&& !valid[0] && !valid[1] && !valid[2] && !valid[3])) {
+		PacketBundle held[4] = {};
+		ap_uint<4> valid = 0;
+		ap_uint<4> ended = 0;
+	#pragma HLS ARRAY_PARTITION variable=held complete
+		ap_uint<2> turn = 0;
+		while (ended != 0xf || valid != 0) {
 #pragma HLS PIPELINE II=1
-		PacketBundle next;
-		if (!ended[0] && !valid[0] && input0.try_read(next)) {
-			if (next[640]) ended[0] = true; else { held[0] = next; valid[0] = true; }
-		}
-		if (!ended[1] && !valid[1] && input1.try_read(next)) {
-			if (next[640]) ended[1] = true; else { held[1] = next; valid[1] = true; }
-		}
-		if (!ended[2] && !valid[2] && input2.try_read(next)) {
-			if (next[640]) ended[2] = true; else { held[2] = next; valid[2] = true; }
-		}
-		if (!ended[3] && !valid[3] && input3.try_read(next)) {
-			if (next[640]) ended[3] = true; else { held[3] = next; valid[3] = true; }
+			ap_uint<4> next_valid = valid;
+			ap_uint<4> next_ended = ended;
+			PacketBundle next;
+			if (!ended[0] && !valid[0] && input0.try_read(next)) {
+				if (next[640]) next_ended[0] = 1; else { held[0] = next; next_valid[0] = 1; }
+			}
+			if (!ended[1] && !valid[1] && input1.try_read(next)) {
+				if (next[640]) next_ended[1] = 1; else { held[1] = next; next_valid[1] = 1; }
+			}
+			if (!ended[2] && !valid[2] && input2.try_read(next)) {
+				if (next[640]) next_ended[2] = 1; else { held[2] = next; next_valid[2] = 1; }
+			}
+			if (!ended[3] && !valid[3] && input3.try_read(next)) {
+				if (next[640]) next_ended[3] = 1; else { held[3] = next; next_valid[3] = 1; }
 		}
 		ap_uint<2> selected = turn;
 		bool have = false;
@@ -337,12 +340,14 @@ void merge15_bundle_mux4(tapa::istream<PacketBundle>& input0,
 #pragma HLS UNROLL
 			const ap_uint<2> candidate = turn + offset;
 			if (!have && valid[candidate]) { selected = candidate; have = true; }
+			}
+			if (have && output.try_write(held[selected])) {
+				next_valid[selected] = 0;
+				turn = selected + 1;
+			}
+			valid = next_valid;
+			ended = next_ended;
 		}
-		if (have && output.try_write(held[selected])) {
-			valid[selected] = false;
-			turn = selected + 1;
-		}
-	}
 	output.write(end_bundle());
 }
 
@@ -351,28 +356,30 @@ void merge15_completion_mux4(tapa::istream<CompletionToken>& input0,
 		tapa::istream<CompletionToken>& input2,
 		tapa::istream<CompletionToken>& input3,
 		tapa::ostream<CompletionToken>& output) {
-	CompletionToken held[4] = {};
-	bool valid[4] = {};
-	bool ended[4] = {};
-#pragma HLS ARRAY_PARTITION variable=held complete
-#pragma HLS ARRAY_PARTITION variable=valid complete
-#pragma HLS ARRAY_PARTITION variable=ended complete
-	ap_uint<2> turn = 0;
-	while (!(ended[0] && ended[1] && ended[2] && ended[3]
-			&& !valid[0] && !valid[1] && !valid[2] && !valid[3])) {
-#pragma HLS PIPELINE II=1
-		CompletionToken next;
-		if (!ended[0] && !valid[0] && input0.try_read(next)) {
-			if (next[64]) ended[0] = true; else { held[0] = next; valid[0] = true; }
-		}
-		if (!ended[1] && !valid[1] && input1.try_read(next)) {
-			if (next[64]) ended[1] = true; else { held[1] = next; valid[1] = true; }
-		}
-		if (!ended[2] && !valid[2] && input2.try_read(next)) {
-			if (next[64]) ended[2] = true; else { held[2] = next; valid[2] = true; }
-		}
-		if (!ended[3] && !valid[3] && input3.try_read(next)) {
-			if (next[64]) ended[3] = true; else { held[3] = next; valid[3] = true; }
+		CompletionToken held[4] = {};
+		ap_uint<4> valid = 0;
+		ap_uint<4> ended = 0;
+	#pragma HLS ARRAY_PARTITION variable=held complete
+		ap_uint<2> turn = 0;
+		while (ended != 0xf || valid != 0) {
+			// A completion is sparse control traffic.  Keep held/valid/ended as
+			// one sequential transaction so HLS cannot commit the payload without
+			// its valid bit when inputs become active concurrently.
+#pragma HLS PIPELINE off
+			ap_uint<4> next_valid = valid;
+			ap_uint<4> next_ended = ended;
+			CompletionToken next;
+			if (!ended[0] && !valid[0] && input0.try_read(next)) {
+				if (next[64]) next_ended[0] = 1; else { held[0] = next; next_valid[0] = 1; }
+			}
+			if (!ended[1] && !valid[1] && input1.try_read(next)) {
+				if (next[64]) next_ended[1] = 1; else { held[1] = next; next_valid[1] = 1; }
+			}
+			if (!ended[2] && !valid[2] && input2.try_read(next)) {
+				if (next[64]) next_ended[2] = 1; else { held[2] = next; next_valid[2] = 1; }
+			}
+			if (!ended[3] && !valid[3] && input3.try_read(next)) {
+				if (next[64]) next_ended[3] = 1; else { held[3] = next; next_valid[3] = 1; }
 		}
 		ap_uint<2> selected = turn;
 		bool have = false;
@@ -380,12 +387,14 @@ void merge15_completion_mux4(tapa::istream<CompletionToken>& input0,
 #pragma HLS UNROLL
 			const ap_uint<2> candidate = turn + offset;
 			if (!have && valid[candidate]) { selected = candidate; have = true; }
+			}
+			if (have && output.try_write(held[selected])) {
+				next_valid[selected] = 0;
+				turn = selected + 1;
+			}
+			valid = next_valid;
+			ended = next_ended;
 		}
-		if (have && output.try_write(held[selected])) {
-			valid[selected] = false;
-			turn = selected + 1;
-		}
-	}
 	output.write(end_completion());
 }
 

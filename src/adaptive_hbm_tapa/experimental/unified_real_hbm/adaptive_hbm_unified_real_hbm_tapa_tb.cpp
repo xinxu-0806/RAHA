@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <array>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -153,20 +154,25 @@ int main(int argc, char** argv) {
 	// than the old four-entry central command FIFO could absorb before the row
 	// boundaries were broadcast.  Independent embedded command readers must
 	// complete this row without relying on an artificially deep on-chip FIFO.
+	uint32_t imbalanced_commands = 64;
+	if (const char* text = std::getenv("UNIFIED_REAL_IMBALANCED_COMMANDS"))
+		imbalanced_commands = std::stoul(text);
 	{
 		const uint32_t row = logical_rows.size();
 		const uint32_t base = 80000;
-		for (unsigned command = 0; command < 64; ++command) {
+		for (unsigned command = 0; command < imbalanced_commands; ++command) {
 			add_b_task(1, {{base + command, 1.0f}}, 1.0f);
 			expected[{row, base + command}] = 1.0f;
 		}
 		for (unsigned shard = 0; shard < 8; ++shard) {
 			if (shard == 1) continue;
-			add_b_task(shard, {{base + 64 + shard, 1.0f}}, 1.0f);
-			expected[{row, base + 64 + shard}] = 1.0f;
+			add_b_task(shard,
+				{{base + imbalanced_commands + shard, 1.0f}}, 1.0f);
+			expected[{row, base + imbalanced_commands + shard}] = 1.0f;
 		}
-		add_profile(ADAPT_FP32_DENSE, 71, 0xff, base, 128);
-		expected_nnz[row] = 71;
+		add_profile(ADAPT_FP32_DENSE, imbalanced_commands + 7, 0xff,
+			base, imbalanced_commands + 64);
+		expected_nnz[row] = imbalanced_commands + 7;
 		expected_route[row] = UNIFIED_FULL_OUTPUT_DENSE;
 	}
 
@@ -176,7 +182,10 @@ int main(int argc, char** argv) {
 	// contexts are repeatedly allocated and retired behind realistic reader
 	// boundaries.  Each row uses distinct keys, which makes output accounting
 	// exact without hiding a missing completion behind a duplicate reduction.
-	for (uint32_t stress = 0; stress < 4096; ++stress) {
+	uint32_t stress_rows = 4096;
+	if (const char* text = std::getenv("UNIFIED_REAL_STRESS_ROWS"))
+		stress_rows = std::stoul(text);
+	for (uint32_t stress = 0; stress < stress_rows; ++stress) {
 		const uint32_t row = logical_rows.size();
 		const uint32_t base = 100000 + stress * 64;
 		for (unsigned shard = 0; shard < 8; ++shard) {
@@ -339,8 +348,8 @@ int main(int argc, char** argv) {
 				+ (expected_wide_rows.count(row.first) ? 1u : 0u)
 				|| eor_nnz[row.first] != row.second) return 7;
 	}
-	const unsigned expected_dense_fragments = 3 + 4096;
-	const unsigned expected_dense_physical_units = 4 + 4096;
+	const unsigned expected_dense_fragments = 3 + stress_rows;
+	const unsigned expected_dense_physical_units = 4 + stress_rows;
 	if (scheduler_stats[0] != routes.size()
 			|| scheduler_stats[1] != routes.size()
 			|| scheduler_stats[3] != expected_dense_fragments
@@ -348,7 +357,8 @@ int main(int argc, char** argv) {
 			|| dense_stats[0] + dense_stats[6] != expected_dense_physical_units
 			|| dense_stats[5] != 0 || dense_stats[11] != 0) return 8;
 
-	std::printf("UNIFIED_REAL_HBM_CSIM: PASS fragments=%zu logical_rows=%zu ordinary_merge=2 heavy_merge=1 dense=3 wide_dense=1 empty=1 cross_64k_row=1 imbalanced_shard_commands=64 items=%zu real_fetch=8 real_scale=8 real_shard_local_merge=8 postlocal_adapter=8 four_hbm=1\n",
-		routes.size(), expected_nnz.size(), expected.size());
+	std::printf("UNIFIED_REAL_HBM_CSIM: PASS fragments=%zu logical_rows=%zu ordinary_merge=2 heavy_merge=1 dense=3 wide_dense=1 empty=1 cross_64k_row=1 imbalanced_shard_commands=%u items=%zu real_fetch=8 real_scale=8 real_shard_local_merge=8 postlocal_adapter=8 four_hbm=1\n",
+		routes.size(), expected_nnz.size(), imbalanced_commands,
+		expected.size());
 	return 0;
 }

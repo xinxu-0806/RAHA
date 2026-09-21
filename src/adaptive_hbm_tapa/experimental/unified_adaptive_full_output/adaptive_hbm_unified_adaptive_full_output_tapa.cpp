@@ -148,9 +148,7 @@ void unified_full_scheduler(
 #pragma HLS ARRAY_PARTITION variable=active_dense_slot complete
 	ap_uint<8> generation_counter = 0;
 	MergeAllocator8CommandToken held_command = 0;
-	MergeAllocator8EorToken held_eor = 0;
 	bool command_valid = false;
-	bool eor_valid = false;
 	bool command_done = false;
 	bool eor_done = false;
 	bool dispatch_done = false;
@@ -167,43 +165,51 @@ void unified_full_scheduler(
 	id_t blocked_cycles = 0;
 	id_t route_errors = 0;
 
-	while (!(dispatch_done && eor_done && !eor_valid && busy == 0)) {
-#pragma HLS PIPELINE II=1
+	while (!(dispatch_done && eor_done && busy == 0)) {
+		// The held command and allocator tables form one control-state transaction.
+		// Keep iterations sequential: pipelining this loop lets a
+		// later iteration consume an input before the earlier state update commits,
+		// which can silently drop the completion that releases a full allocation.
+#pragma HLS PIPELINE off
 #pragma HLS LOOP_TRIPCOUNT min=8 max=1048576 avg=4096
 		const ap_uint<8> allocation_busy = busy;
 		const ap_uint<8> allocation_free_leaf = free_leaf;
 		const ap_uint<2> allocation_free_dense = free_dense;
 
-		if (eor_valid) {
-			const ap_uint<3> context = held_eor.range(2, 0);
-			const ap_uint<8> generation = held_eor.range(10, 3);
-			const id_t row = held_eor.range(42, 11);
-			const bool accepted = busy[context]
-				&& active_generation[context] == generation
-				&& active_row[context] == row;
-			ap_uint<8> released = 0;
-			ap_uint<3> status = 0;
-			if (accepted) {
-				if (active_is_dense[context]) {
-					if (active_is_wide[context]) free_dense = 3;
-					else free_dense[active_dense_slot[context]] = 1;
-				} else if (!active_is_heavy[context]) {
-					released = active_leaf_mask[context];
-					free_leaf |= released;
-				}
-				busy[context] = 0;
-				active_leaf_mask[context] = 0;
-				active_is_wide[context] = 0;
-				++completed_count;
+		MergeAllocator8EorToken eor;
+		if (!eor_done && eor_input.try_read(eor)) {
+			if (eor[64]) {
+				eor_done = true;
 			} else {
-				status = 1;
-				++stale_count;
+				const ap_uint<3> context = eor.range(2, 0);
+				const ap_uint<8> generation = eor.range(10, 3);
+				const id_t row = eor.range(42, 11);
+				const bool accepted = busy[context]
+					&& active_generation[context] == generation
+					&& active_row[context] == row;
+				ap_uint<8> released = 0;
+				ap_uint<3> status = 0;
+				if (accepted) {
+					if (active_is_dense[context]) {
+						if (active_is_wide[context]) free_dense = 3;
+						else free_dense[active_dense_slot[context]] = 1;
+					} else if (!active_is_heavy[context]) {
+						released = active_leaf_mask[context];
+						free_leaf |= released;
+					}
+					busy[context] = 0;
+					active_leaf_mask[context] = 0;
+					active_is_wide[context] = 0;
+					++completed_count;
+				} else {
+					status = 1;
+					++stale_count;
+				}
+				MergeAllocator8AckToken ack = 0;
+				ack.range(63, 0) = make_ack(eor.range(63, 0),
+					accepted, status, released);
+				ack_output.write(ack);
 			}
-			MergeAllocator8AckToken ack = 0;
-			ack.range(63, 0) = make_ack(held_eor.range(63, 0),
-				accepted, status, released);
-			ack_output.write(ack);
-			eor_valid = false;
 		}
 
 		if (command_valid) {
@@ -215,6 +221,20 @@ void unified_full_scheduler(
 			const bool heavy = !dense && heavy_merge_product_threshold != 0
 				&& (id_t)command.range(105, 74)
 					>= heavy_merge_product_threshold;
+			// The heavy P-merger and the normal buddy tree are independently
+			// parallel, but they reconverge at the bounded output/completion fabric.
+			// Do not leave rows live on both sides of that reconvergence: a heavy
+			// row followed immediately by a root-width normal row can otherwise
+			// fill both return paths before either completion reaches this pool.
+			// This fence preserves all intra-row and normal-row buddy parallelism.
+			bool heavy_live = false;
+			for (int active = 0; active < 8; ++active) {
+#pragma HLS UNROLL
+				heavy_live |= allocation_busy[active]
+					&& active_is_heavy[active];
+			}
+			const bool mode_isolated = heavy
+				? allocation_busy == 0 : !heavy_live;
 			const bool route_valid = dense
 				|| route == UNIFIED_FULL_ROUTE_MERGE;
 			const ap_uint<4> width = allocation_width(source_mask);
@@ -226,7 +246,7 @@ void unified_full_scheduler(
 				allocation_free_leaf, width, leaf_base, leaf_mask);
 			const bool have_dense = !dense || (wide
 				? allocation_free_dense == 3 : allocation_free_dense != 0);
-			if (source_mask != 0 && route_valid && have_context
+			if (source_mask != 0 && route_valid && mode_isolated && have_context
 					&& have_leaves && have_dense) {
 				const ap_uint<8> generation = generation_counter + 1;
 				generation_counter = generation;
@@ -287,22 +307,15 @@ void unified_full_scheduler(
 		if (live_leaves > peak_leaves) peak_leaves = live_leaves;
 		if (live_dense > peak_dense) peak_dense = live_dense;
 
-		// Refill after consuming the held tokens.  This keeps one command and
-		// one completion buffered without reducing II, and prevents a FIFO
-		// read from feeding the allocator state transition combinationally in
-		// the same cycle.
+		// Refill the command after consuming the held token.  Commands need a
+		// holding register because allocation can be blocked; EORs are handled
+		// transactionally at the top of the loop and never split into payload
+		// and valid state across iterations.
 		if (!command_valid && !command_done) {
 			MergeAllocator8CommandToken token;
 			if (command_input.try_read(token)) {
 				if (token[128]) command_done = true;
 				else { held_command = token; command_valid = true; }
-			}
-		}
-		if (!eor_valid && !eor_done) {
-			MergeAllocator8EorToken token;
-			if (eor_input.try_read(token)) {
-				if (token[64]) eor_done = true;
-				else { held_eor = token; eor_valid = true; }
 			}
 		}
 	}
@@ -619,7 +632,10 @@ void unified_full_heavy_source_pack4(
 	bool row_error = false;
 	bool done = false;
 	while (!done) {
-#pragma HLS PIPELINE II=1
+		// EOR and terminal tokens update loop-carried state and can emit two
+		// output packets.  Pipelining this loop lets HLS issue the next blocking
+		// read before those updates commit, which can strand the consumed EOR.
+#pragma HLS PIPELINE off
 		const UnifiedFullDenseSourceToken token = input.read();
 		if (token[109]) {
 			if (count != 0)
@@ -823,7 +839,10 @@ void unified_full_heavy_merge4(
 			UnifiedHeavyVector4Token token = forward0 ? first0 : first1;
 			bool row_done = false;
 			while (!row_done) {
-#pragma HLS PIPELINE II=1
+				// row_done is changed by an EOR consumed from a blocking stream.
+				// A pipelined loop can launch another read before that update commits,
+				// leaving the RTL permanently waiting on the already-ended input.
+#pragma HLS PIPELINE off
 #pragma HLS LOOP_TRIPCOUNT min=1 max=1048576 avg=1024
 				if (token[318]) {
 					row_error |= token[319]
@@ -864,47 +883,72 @@ void unified_full_heavy_merge4(
 			first1.range(255, 0), first1.range(258, 256));
 		bool done0 = false;
 		bool done1 = false;
+		UnifiedHeavyVector4Token held0 = 0;
+		UnifiedHeavyVector4Token held1 = 0;
+		bool held0_valid = false;
+		bool held1_valid = false;
 		while (!(done0 && done1)) {
-#pragma HLS PIPELINE II=1
+			// Refill the two children independently.  The explicit holding registers
+			// decouple EOR state updates from the availability of the next selected
+			// FIFO, while retaining the packet-frontier P-merge recurrence.
+#pragma HLS PIPELINE off
 #pragma HLS LOOP_TRIPCOUNT min=2 max=1048576 avg=4096
-			const bool take0 = !done0 && (done1 || frontier0 <= frontier1);
-			UnifiedHeavyVector4Token token = take0
-				? input0.read() : input1.read();
-			row_error |= token[319]
-				|| !unified_full_heavy_vector_identity_equal(identity, token);
-			if (token[318] || token[321]) {
-				if (take0) {
-					done0 = true;
-					frontier0 = 65536;
-				} else {
-					done1 = true;
-					frontier1 = 65536;
+			if (!done0 && !held0_valid) {
+				UnifiedHeavyVector4Token token0;
+				if (input0.try_read(token0)) {
+					held0 = token0;
+					held0_valid = true;
 				}
-				row_error |= token[321];
-				continue;
+			}
+			if (!done1 && !held1_valid) {
+				UnifiedHeavyVector4Token token1;
+				if (input1.try_read(token1)) {
+					held1 = token1;
+					held1_valid = true;
+				}
 			}
 
-			ap_uint<256> next_carry_word = 0;
-			ap_uint<3> next_carry_count = 0;
-			unified_full_heavy_merge_vectors4(
-				carry_word, carry_count,
-				token.range(255, 0), token.range(258, 256),
-				low_word, low_count, next_carry_word, next_carry_count);
-			carry_word = next_carry_word;
-			carry_count = next_carry_count;
-			if (take0)
-				frontier0 = unified_full_heavy_packet_frontier(
-					token.range(255, 0), token.range(258, 256));
-			else
-				frontier1 = unified_full_heavy_packet_frontier(
-					token.range(255, 0), token.range(258, 256));
-			if (low_count != 0) {
-				UnifiedHeavyVector4Token low = identity;
-				low.range(255, 0) = low_word;
-				low.range(258, 256) = low_count;
-				low[318] = 0;
-				low[319] = row_error;
-				output.write(low);
+			const bool take0 = !done0 && (done1 || frontier0 <= frontier1);
+			const bool selected_valid = take0 ? held0_valid : held1_valid;
+			if (selected_valid) {
+				UnifiedHeavyVector4Token token = take0 ? held0 : held1;
+				if (take0) held0_valid = false;
+				else held1_valid = false;
+				row_error |= token[319]
+					|| !unified_full_heavy_vector_identity_equal(identity, token);
+				if (token[318] || token[321]) {
+					if (take0) {
+						done0 = true;
+						frontier0 = 65536;
+					} else {
+						done1 = true;
+						frontier1 = 65536;
+					}
+					row_error |= token[321];
+				} else {
+					ap_uint<256> next_carry_word = 0;
+					ap_uint<3> next_carry_count = 0;
+					unified_full_heavy_merge_vectors4(
+						carry_word, carry_count,
+						token.range(255, 0), token.range(258, 256),
+						low_word, low_count, next_carry_word, next_carry_count);
+					carry_word = next_carry_word;
+					carry_count = next_carry_count;
+					if (take0)
+						frontier0 = unified_full_heavy_packet_frontier(
+							token.range(255, 0), token.range(258, 256));
+					else
+						frontier1 = unified_full_heavy_packet_frontier(
+							token.range(255, 0), token.range(258, 256));
+					if (low_count != 0) {
+						UnifiedHeavyVector4Token low = identity;
+						low.range(255, 0) = low_word;
+						low.range(258, 256) = low_count;
+						low[318] = 0;
+						low[319] = row_error;
+						output.write(low);
+					}
+				}
 			}
 		}
 		if (carry_count != 0) {
@@ -1609,30 +1653,32 @@ void unified_full_bundle_mux2(
 		tapa::istream<PacketBundle>& input0,
 		tapa::istream<PacketBundle>& input1,
 		tapa::ostream<PacketBundle>& output) {
-	PacketBundle held[2] = {};
-	bool valid[2] = {};
-	bool ended[2] = {};
-#pragma HLS ARRAY_PARTITION variable=held complete
-#pragma HLS ARRAY_PARTITION variable=valid complete
-#pragma HLS ARRAY_PARTITION variable=ended complete
-	ap_uint<1> turn = 0;
-	while (!(ended[0] && ended[1] && !valid[0] && !valid[1])) {
+		PacketBundle held[2] = {};
+		ap_uint<2> valid = 0;
+		ap_uint<2> ended = 0;
+	#pragma HLS ARRAY_PARTITION variable=held complete
+		ap_uint<1> turn = 0;
+		while (ended != 3 || valid != 0) {
 #pragma HLS PIPELINE II=1
-		PacketBundle next;
-		if (!ended[0] && !valid[0] && input0.try_read(next)) {
-			if (next[640]) ended[0] = true;
-			else { held[0] = next; valid[0] = true; }
+			ap_uint<2> next_valid = valid;
+			ap_uint<2> next_ended = ended;
+			PacketBundle next;
+			if (!ended[0] && !valid[0] && input0.try_read(next)) {
+				if (next[640]) next_ended[0] = 1;
+				else { held[0] = next; next_valid[0] = 1; }
+			}
+			if (!ended[1] && !valid[1] && input1.try_read(next)) {
+				if (next[640]) next_ended[1] = 1;
+				else { held[1] = next; next_valid[1] = 1; }
+			}
+			const ap_uint<1> selected = valid[turn] ? turn : (ap_uint<1>)(!turn);
+			if (valid[selected] && output.try_write(held[selected])) {
+				next_valid[selected] = 0;
+				turn = !selected;
+			}
+			valid = next_valid;
+			ended = next_ended;
 		}
-		if (!ended[1] && !valid[1] && input1.try_read(next)) {
-			if (next[640]) ended[1] = true;
-			else { held[1] = next; valid[1] = true; }
-		}
-		const ap_uint<1> selected = valid[turn] ? turn : (ap_uint<1>)(!turn);
-		if (valid[selected] && output.try_write(held[selected])) {
-			valid[selected] = false;
-			turn = !selected;
-		}
-	}
 	output.write(end_bundle());
 }
 
@@ -1640,30 +1686,35 @@ void unified_full_completion_mux2(
 		tapa::istream<CompletionToken>& input0,
 		tapa::istream<CompletionToken>& input1,
 		tapa::ostream<CompletionToken>& output) {
-	CompletionToken held[2] = {};
-	bool valid[2] = {};
-	bool ended[2] = {};
-#pragma HLS ARRAY_PARTITION variable=held complete
-#pragma HLS ARRAY_PARTITION variable=valid complete
-#pragma HLS ARRAY_PARTITION variable=ended complete
-	ap_uint<1> turn = 0;
-	while (!(ended[0] && ended[1] && !valid[0] && !valid[1])) {
-#pragma HLS PIPELINE II=1
-		CompletionToken next;
-		if (!ended[0] && !valid[0] && input0.try_read(next)) {
-			if (next[64]) ended[0] = true;
-			else { held[0] = next; valid[0] = true; }
+		CompletionToken held[2] = {};
+		ap_uint<2> valid = 0;
+		ap_uint<2> ended = 0;
+	#pragma HLS ARRAY_PARTITION variable=held complete
+		ap_uint<1> turn = 0;
+		while (ended != 3 || valid != 0) {
+			// Completion traffic is one token per physical row.  Sequential
+			// state updates prevent a held token and its valid bit from diverging
+			// in synthesized RTL when both input sides change together.
+#pragma HLS PIPELINE off
+			ap_uint<2> next_valid = valid;
+			ap_uint<2> next_ended = ended;
+			CompletionToken next;
+			if (!ended[0] && !valid[0] && input0.try_read(next)) {
+				if (next[64]) next_ended[0] = 1;
+				else { held[0] = next; next_valid[0] = 1; }
+			}
+			if (!ended[1] && !valid[1] && input1.try_read(next)) {
+				if (next[64]) next_ended[1] = 1;
+				else { held[1] = next; next_valid[1] = 1; }
+			}
+			const ap_uint<1> selected = valid[turn] ? turn : (ap_uint<1>)(!turn);
+			if (valid[selected] && output.try_write(held[selected])) {
+				next_valid[selected] = 0;
+				turn = !selected;
+			}
+			valid = next_valid;
+			ended = next_ended;
 		}
-		if (!ended[1] && !valid[1] && input1.try_read(next)) {
-			if (next[64]) ended[1] = true;
-			else { held[1] = next; valid[1] = true; }
-		}
-		const ap_uint<1> selected = valid[turn] ? turn : (ap_uint<1>)(!turn);
-		if (valid[selected] && output.try_write(held[selected])) {
-			valid[selected] = false;
-			turn = !selected;
-		}
-	}
 	output.write(end_completion());
 }
 
@@ -1674,15 +1725,17 @@ void unified_full_completion_mux2(
 void unified_full_wide_completion_coalesce(
 		tapa::istream<CompletionToken>& input,
 		tapa::ostream<CompletionToken>& output) {
-	ap_uint<64> pending[8] = {};
-	bool valid[8] = {};
-#pragma HLS ARRAY_PARTITION variable=pending complete
-#pragma HLS ARRAY_PARTITION variable=valid complete
+		ap_uint<64> pending[8] = {};
+		ap_uint<8> valid = 0;
+	#pragma HLS ARRAY_PARTITION variable=pending complete
 	bool done = false;
 	bool terminal_seen = false;
 	ap_uint<4> drain_context = 0;
 	while (!done) {
-#pragma HLS PIPELINE II=1
+		// The two halves of a wide row can arrive in adjacent iterations for the
+		// same allocator context.  pending/valid must commit before the second half
+		// tests them; a depth-3, II-2 pipeline can classify both as the first half.
+#pragma HLS PIPELINE off
 		if (terminal_seen) {
 			if (drain_context < 8) {
 				if (valid[drain_context]) {

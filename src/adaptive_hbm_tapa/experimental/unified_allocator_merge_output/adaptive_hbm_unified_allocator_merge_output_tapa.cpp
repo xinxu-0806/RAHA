@@ -523,9 +523,10 @@ void unified_allocator_source_read(
 	}
 }
 
-// All active allocations own disjoint leaves.  Therefore at most one held
-// source token can target any leaf; the crossbar can commit up to eight tokens
-// per cycle without arbitration between numerical producers.
+// All active allocations own disjoint leaves.  Route one held token per cycle
+// with fair selection across sources.  A failed leaf write advances the search
+// rather than blocking other leaves, so this keeps the direct crossbar free of
+// the intermediate head-of-line dependencies of the butterfly network.
 void unified_allocator_source_crossbar8(
 		tapa::istream<UnifiedRoutedLeafToken>& source0,
 		tapa::istream<UnifiedRoutedLeafToken>& source1,
@@ -543,25 +544,23 @@ void unified_allocator_source_crossbar8(
 		tapa::ostream<MergeForwardTree8Token>& leaf5,
 		tapa::ostream<MergeForwardTree8Token>& leaf6,
 		tapa::ostream<MergeForwardTree8Token>& leaf7) {
-	UnifiedRoutedLeafToken held[8] = {};
-	bool valid[8] = {};
-	bool ended[8] = {};
-#pragma HLS ARRAY_PARTITION variable=held complete
-#pragma HLS ARRAY_PARTITION variable=valid complete
-#pragma HLS ARRAY_PARTITION variable=ended complete
-	while (!(ended[0] && ended[1] && ended[2] && ended[3]
-			&& ended[4] && ended[5] && ended[6] && ended[7]
-			&& !valid[0] && !valid[1] && !valid[2] && !valid[3]
-			&& !valid[4] && !valid[5] && !valid[6] && !valid[7])) {
-#pragma HLS PIPELINE II=1
-#define CROSSBAR_READ(S, STREAM) \
-		if (!ended[S] && !valid[S]) { \
-			UnifiedRoutedLeafToken token; \
-			if (STREAM.try_read(token)) { \
-				if (token[132]) ended[S] = true; \
-				else { held[S] = token; valid[S] = true; } \
-			} \
-		}
+		UnifiedRoutedLeafToken held[8] = {};
+		ap_uint<8> valid = 0;
+		ap_uint<8> ended = 0;
+		ap_uint<3> turn = 0;
+	#pragma HLS ARRAY_PARTITION variable=held complete
+		while (ended != 0xff || valid != 0) {
+	#pragma HLS PIPELINE II=2
+		ap_uint<8> next_valid = valid;
+		ap_uint<8> next_ended = ended;
+	#define CROSSBAR_READ(S, STREAM) \
+			if (!ended[S] && !valid[S]) { \
+				UnifiedRoutedLeafToken token; \
+				if (STREAM.try_read(token)) { \
+					if (token[132]) next_ended[S] = 1; \
+					else { held[S] = token; next_valid[S] = 1; } \
+				} \
+			}
 		CROSSBAR_READ(0, source0)
 		CROSSBAR_READ(1, source1)
 		CROSSBAR_READ(2, source2)
@@ -571,39 +570,184 @@ void unified_allocator_source_crossbar8(
 		CROSSBAR_READ(6, source6)
 		CROSSBAR_READ(7, source7)
 #undef CROSSBAR_READ
-		bool emitted[8] = {};
-#pragma HLS ARRAY_PARTITION variable=emitted complete
-#define CROSSBAR_WRITE(LEAF, STREAM) \
-		{ \
-			bool have = false; \
-			ap_uint<3> selected = 0; \
-			for (int source = 0; source < 8; ++source) { \
- _Pragma("HLS UNROLL") \
-				if (!have && valid[source] \
-						&& held[source].range(131, 129) == LEAF) { \
-					have = true; selected = source; \
-				} \
-			} \
-			if (have && STREAM.try_write(held[selected].range(128, 0))) \
-				emitted[selected] = true; \
-		}
-		CROSSBAR_WRITE(0, leaf0)
-		CROSSBAR_WRITE(1, leaf1)
-		CROSSBAR_WRITE(2, leaf2)
-		CROSSBAR_WRITE(3, leaf3)
-		CROSSBAR_WRITE(4, leaf4)
-		CROSSBAR_WRITE(5, leaf5)
-		CROSSBAR_WRITE(6, leaf6)
-		CROSSBAR_WRITE(7, leaf7)
-#undef CROSSBAR_WRITE
-		for (int source = 0; source < 8; ++source) {
+		bool have = false;
+		ap_uint<3> selected = turn;
+		for (int offset = 0; offset < 8; ++offset) {
 #pragma HLS UNROLL
-			if (emitted[source]) valid[source] = false;
+			const ap_uint<3> candidate = turn + offset;
+			if (!have && valid[candidate]) {
+				have = true;
+				selected = candidate;
+			}
+		}
+		bool emitted = false;
+		if (have) {
+			const UnifiedRoutedLeafToken routed = held[selected];
+			const MergeForwardTree8Token token = routed.range(128, 0);
+			switch ((unsigned)routed.range(131, 129)) {
+			case 0: emitted = leaf0.try_write(token); break;
+			case 1: emitted = leaf1.try_write(token); break;
+			case 2: emitted = leaf2.try_write(token); break;
+			case 3: emitted = leaf3.try_write(token); break;
+			case 4: emitted = leaf4.try_write(token); break;
+			case 5: emitted = leaf5.try_write(token); break;
+			case 6: emitted = leaf6.try_write(token); break;
+			default: emitted = leaf7.try_write(token); break;
+			}
+			if (emitted) next_valid[selected] = 0;
+			turn = selected + 1;
+		} else {
+			turn = turn + 1;
+		}
+			valid = next_valid;
+			ended = next_ended;
+		}
+	const MergeForwardTree8Token end = terminal_token();
+	leaf0.write(end); leaf1.write(end); leaf2.write(end); leaf3.write(end);
+	leaf4.write(end); leaf5.write(end); leaf6.write(end); leaf7.write(end);
+}
+
+// A source pair has no legal destination conflict because allocator-owned leaf
+// blocks are disjoint.  Still serialize a conflict defensively, then expose one
+// independent stream per leaf for a single downstream arbitration hop.
+void unified_allocator_source_router2(
+		tapa::istream<UnifiedRoutedLeafToken>& source0,
+		tapa::istream<UnifiedRoutedLeafToken>& source1,
+		tapa::ostream<MergeForwardTree8Token>& leaf0,
+		tapa::ostream<MergeForwardTree8Token>& leaf1,
+		tapa::ostream<MergeForwardTree8Token>& leaf2,
+		tapa::ostream<MergeForwardTree8Token>& leaf3,
+		tapa::ostream<MergeForwardTree8Token>& leaf4,
+		tapa::ostream<MergeForwardTree8Token>& leaf5,
+		tapa::ostream<MergeForwardTree8Token>& leaf6,
+		tapa::ostream<MergeForwardTree8Token>& leaf7) {
+	UnifiedRoutedLeafToken held0 = 0;
+	UnifiedRoutedLeafToken held1 = 0;
+	bool valid0 = false;
+	bool valid1 = false;
+	bool ended0 = false;
+	bool ended1 = false;
+	while (!(ended0 && ended1 && !valid0 && !valid1)) {
+#pragma HLS PIPELINE II=2
+		if (!ended0 && !valid0) {
+			UnifiedRoutedLeafToken token;
+			if (source0.try_read(token)) {
+				if (token[132]) ended0 = true;
+				else { held0 = token; valid0 = true; }
+			}
+		}
+		if (!ended1 && !valid1) {
+			UnifiedRoutedLeafToken token;
+			if (source1.try_read(token)) {
+				if (token[132]) ended1 = true;
+				else { held1 = token; valid1 = true; }
+			}
+		}
+		const ap_uint<3> destination0 = held0.range(131, 129);
+		const ap_uint<3> destination1 = held1.range(131, 129);
+		bool emitted0 = false;
+		bool emitted1 = false;
+#define ROUTER2_LEAF(DESTINATION, STREAM) \
+		{ \
+			const bool match0 = valid0 && destination0 == DESTINATION; \
+			const bool match1 = valid1 && destination1 == DESTINATION; \
+			if ((match0 || match1) \
+					&& STREAM.try_write((match0 ? held0 : held1).range(128, 0))) { \
+				if (match0) emitted0 = true; else emitted1 = true; \
+			} \
+		}
+		ROUTER2_LEAF(0, leaf0)
+		ROUTER2_LEAF(1, leaf1)
+		ROUTER2_LEAF(2, leaf2)
+		ROUTER2_LEAF(3, leaf3)
+		ROUTER2_LEAF(4, leaf4)
+		ROUTER2_LEAF(5, leaf5)
+		ROUTER2_LEAF(6, leaf6)
+		ROUTER2_LEAF(7, leaf7)
+#undef ROUTER2_LEAF
+		if (emitted0) valid0 = false;
+		if (emitted1) valid1 = false;
+	}
+	const MergeForwardTree8Token end = terminal_token();
+	leaf0.write(end); leaf1.write(end); leaf2.write(end); leaf3.write(end);
+	leaf4.write(end); leaf5.write(end); leaf6.write(end); leaf7.write(end);
+}
+
+// One source owns at most one destination at a time.  Giving every source an
+// independent II=1 demux prevents the local merge from being throttled by an
+// unrelated source before the per-leaf arbitration point.
+void unified_allocator_source_router1(
+		tapa::istream<UnifiedRoutedLeafToken>& source,
+		tapa::ostream<MergeForwardTree8Token>& leaf0,
+		tapa::ostream<MergeForwardTree8Token>& leaf1,
+		tapa::ostream<MergeForwardTree8Token>& leaf2,
+		tapa::ostream<MergeForwardTree8Token>& leaf3,
+		tapa::ostream<MergeForwardTree8Token>& leaf4,
+		tapa::ostream<MergeForwardTree8Token>& leaf5,
+		tapa::ostream<MergeForwardTree8Token>& leaf6,
+		tapa::ostream<MergeForwardTree8Token>& leaf7) {
+	bool done = false;
+	while (!done) {
+#pragma HLS PIPELINE II=1
+		UnifiedRoutedLeafToken routed;
+		if (!source.try_read(routed)) continue;
+		if (routed[132]) {
+			done = true;
+			continue;
+		}
+		const MergeForwardTree8Token token = routed.range(128, 0);
+		switch ((unsigned)routed.range(131, 129)) {
+		case 0: leaf0.write(token); break;
+		case 1: leaf1.write(token); break;
+		case 2: leaf2.write(token); break;
+		case 3: leaf3.write(token); break;
+		case 4: leaf4.write(token); break;
+		case 5: leaf5.write(token); break;
+		case 6: leaf6.write(token); break;
+		default: leaf7.write(token); break;
 		}
 	}
 	const MergeForwardTree8Token end = terminal_token();
 	leaf0.write(end); leaf1.write(end); leaf2.write(end); leaf3.write(end);
 	leaf4.write(end); leaf5.write(end); leaf6.write(end); leaf7.write(end);
+}
+
+void unified_allocator_leaf_mux4(
+		tapa::istream<MergeForwardTree8Token>& input0,
+		tapa::istream<MergeForwardTree8Token>& input1,
+		tapa::istream<MergeForwardTree8Token>& input2,
+		tapa::istream<MergeForwardTree8Token>& input3,
+		tapa::ostream<MergeForwardTree8Token>& output) {
+	MergeForwardTree8Token held[4] = {};
+	bool valid[4] = {};
+	bool ended[4] = {};
+#pragma HLS ARRAY_PARTITION variable=held complete
+#pragma HLS ARRAY_PARTITION variable=valid complete
+#pragma HLS ARRAY_PARTITION variable=ended complete
+	while (!(ended[0] && ended[1] && ended[2] && ended[3]
+			&& !valid[0] && !valid[1] && !valid[2] && !valid[3])) {
+#pragma HLS PIPELINE II=1
+#define LEAF_MUX_READ(S, STREAM) \
+		if (!ended[S] && !valid[S]) { \
+			MergeForwardTree8Token token; \
+			if (STREAM.try_read(token)) { \
+				if (token[128]) ended[S] = true; \
+				else { held[S] = token; valid[S] = true; } \
+			} \
+		}
+		LEAF_MUX_READ(0, input0)
+		LEAF_MUX_READ(1, input1)
+		LEAF_MUX_READ(2, input2)
+		LEAF_MUX_READ(3, input3)
+#undef LEAF_MUX_READ
+		ap_uint<2> selected = valid[0] ? (ap_uint<2>)0
+			: valid[1] ? (ap_uint<2>)1
+			: valid[2] ? (ap_uint<2>)2 : (ap_uint<2>)3;
+		if ((valid[0] || valid[1] || valid[2] || valid[3])
+				&& output.try_write(held[selected]))
+			valid[selected] = false;
+	}
+	output.write(terminal_token());
 }
 
 // A physically independent 2x2 butterfly switch.  The top-level instantiates

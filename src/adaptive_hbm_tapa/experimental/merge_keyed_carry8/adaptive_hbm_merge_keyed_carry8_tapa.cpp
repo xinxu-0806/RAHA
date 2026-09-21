@@ -95,6 +95,7 @@ void merge_keyed_carry8_state(
 	ap_uint<32> active_col[8];
 	ap_uint<32> base_value[8];
 	ap_uint<3> next_phase[8];
+	ap_uint<4> phase_settle[8];
 	float phase_sum[8][8];
 	float phase_snapshot[8][8];
 	ap_uint<8> phase_valid[8];
@@ -104,6 +105,7 @@ void merge_keyed_carry8_state(
 #pragma HLS ARRAY_PARTITION variable=active_col complete
 #pragma HLS ARRAY_PARTITION variable=base_value complete
 #pragma HLS ARRAY_PARTITION variable=next_phase complete
+#pragma HLS ARRAY_PARTITION variable=phase_settle complete
 // Eight physical phase banks; context is the small address within each bank.
 // The snapshot mirror prevents an update read and a flush read from competing
 // for the same 1R1W memory port.  Both copies are written together.
@@ -119,6 +121,7 @@ void merge_keyed_carry8_state(
 		active_col[context] = 0;
 		base_value[context] = 0;
 		next_phase[context] = 0;
+		phase_settle[context] = 0;
 		phase_valid[context] = 0;
 		for (int phase = 0; phase < 8; ++phase) {
 #pragma HLS UNROLL
@@ -127,13 +130,21 @@ void merge_keyed_carry8_state(
 		}
 	}
 
+	MergeKeyedCarry8InputToken held_source = 0;
+	bool held_valid = false;
 	bool done = false;
 	while (!done) {
 #pragma HLS PIPELINE II=1
 #pragma HLS LOOP_TRIPCOUNT min=1 max=1048576 avg=4096
+		for (int context = 0; context < 8; ++context) {
+#pragma HLS UNROLL
+			if (phase_settle[context] != 0) --phase_settle[context];
+		}
 		MergeKeyedCarry8InputToken source;
-		if (!input.try_read(source)) continue;
+		if (held_valid) source = held_source;
+		else if (!input.try_read(source)) continue;
 		if (source[576]) {
+			held_valid = false;
 			output.write(work_terminal());
 			done = true;
 			continue;
@@ -172,6 +183,20 @@ void merge_keyed_carry8_state(
 		const bool identity_matches = active[context]
 			&& active_row[context] == row
 			&& active_generation[context] == generation;
+		const bool same_key = group_count != 0 && identity_matches
+			&& active_col[context] == compact[0].range(31, 0);
+		const bool needs_snapshot = identity_matches && (eor
+			|| (group_count != 0 && !(same_key && group_count == 1)));
+		// An FP32 phase update takes five cycles.  The next packet may close the
+		// key immediately, so retain it at the FIFO head until every update that
+		// contributes to the snapshot is visible.  The guard covers both the
+		// latency-five FP add and the enclosing eight-stage loop writeback.
+		if (needs_snapshot && phase_settle[context] != 0) {
+			held_source = source;
+			held_valid = true;
+			continue;
+		}
+		held_valid = false;
 		if (active[context] && !identity_matches) protocol_error = true;
 
 		CarryWorkToken work = 0;
@@ -192,8 +217,6 @@ void merge_keyed_carry8_state(
 			else if (active[context] || group_count != 0) work[927] = 1;
 		} else if (group_count != 0) {
 			const ap_uint<32> first_col = compact[0].range(31, 0);
-			const bool same_key = identity_matches
-				&& active_col[context] == first_col;
 			if (identity_matches && active_col[context] > first_col) {
 				work[927] = 1;
 			}
@@ -209,6 +232,7 @@ void merge_keyed_carry8_state(
 				phase_snapshot[context][phase] = updated;
 				phase_valid[context][phase] = 1;
 				next_phase[context] = phase + 1;
+				phase_settle[context] = 12;
 				boundary_merge = true;
 			} else {
 				flush = identity_matches;
@@ -266,6 +290,7 @@ void merge_keyed_carry8_state(
 		if (flush || start_new || eor) {
 			phase_valid[context] = 0;
 			next_phase[context] = 0;
+			phase_settle[context] = 0;
 		}
 		if (start_new) {
 			active[context] = true;

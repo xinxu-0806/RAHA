@@ -104,9 +104,7 @@ void tapa_merge_route_source(
 			bypass.write(packet);
 			continue;
 		}
-
 		const id_t row = packet.range(547, 516);
-		const bool heavy = packet[554];
 		if (packet[551]) {
 			TapaBankedMergeItem eor;
 			eor.row = row;
@@ -116,16 +114,17 @@ void tapa_merge_route_source(
 			eor.errors = packet[553] ? ap_uint<2>(1) : ap_uint<2>(0);
 			eor.destination = row & 7;
 			eor.eor = true;
-			eor.heavy = heavy;
-			// A boundary is also the empty-branch marker required by every
-			// merge/forward node.  It is duplicated one destination bit at a
-			// time; ordinary padding boundaries are removed at the leaves.
-			eor.broadcast = true;
+			eor.heavy = false;
+			// Route the boundary with the row's numerical data.  All eight shard
+			// sources emit one boundary, so the owner root can close every input of
+			// its reduction tree.  Broadcasting boundaries to unrelated roots ties
+			// the eight finite-FIFO paths together and can form a wait cycle under
+			// sustained traffic.
+			eor.broadcast = false;
 			eor.last = false;
 			merge.write(eor);
 			continue;
 		}
-
 		const ap_uint<4> valid = packet.range(515, 512);
 		for (int lane = 0; lane < 8; ++lane) {
 #pragma HLS PIPELINE II=1
@@ -135,12 +134,14 @@ void tapa_merge_route_source(
 			item.col = packet.range(lane * 64 + 15, lane * 64);
 			item.value = packet.range(lane * 64 + 63, lane * 64 + 32);
 			item.products = 0;
-			item.errors = valid == 0 || valid > 8 ? ap_uint<2>(1)
-				: ap_uint<2>(0);
-			item.destination = heavy
-				? tapa_merge_hash(item.col) : (ap_uint<3>)(row & 7);
+			item.errors = valid == 0 || valid > 8
+				? ap_uint<2>(1) : ap_uint<2>(0);
+			// Keep every row within one root.  Different rows still occupy eight
+			// roots concurrently, while no row can form a data/EOR wait cycle
+			// across destination branches.
+			item.destination = row & 7;
 			item.eor = false;
-			item.heavy = heavy;
+			item.heavy = false;
 			item.broadcast = false;
 			item.last = false;
 			merge.write(item);
@@ -149,40 +150,54 @@ void tapa_merge_route_source(
 	merge.write(tapa_merge_terminal());
 }
 
-// Split one destination bit.  Numerical tokens take one branch; EOR control
-// tokens take both so every downstream merge can close an empty row without
-// waiting for the end of the complete matrix stream.
+// Split one destination bit.  A row and its boundary take the same branch;
+// the retained broadcast case is protocol-compatible with older diagnostics.
 template <int BIT>
 static void tapa_merge_flexible_split_impl(
-		tapa::istream<TapaBankedMergeItem>& input,
-		tapa::ostream<TapaBankedMergeItem>& low,
-		tapa::ostream<TapaBankedMergeItem>& high) {
+			tapa::istream<TapaBankedMergeItem>& input,
+			tapa::ostream<TapaBankedMergeItem>& low,
+			tapa::ostream<TapaBankedMergeItem>& high) {
 #pragma HLS INLINE off
+	TapaBankedMergeItem held_low;
+	TapaBankedMergeItem held_high;
+	bool held_valid = false;
+	bool low_pending = false;
+	bool high_pending = false;
 	bool done = false;
 	while (!done) {
-#pragma HLS PIPELINE II=1
-#pragma HLS LOOP_TRIPCOUNT min=1 max=1048576 avg=4096
-		const TapaBankedMergeItem source = input.read();
-		if (source.last) {
-			const TapaBankedMergeItem terminal = tapa_merge_terminal();
-			low.write(terminal);
-			high.write(terminal);
-			done = true;
-		} else if (source.broadcast) {
-			TapaBankedMergeItem item0 = source;
-			TapaBankedMergeItem item1 = source;
-			item0.destination[BIT] = 0;
-			item1.destination[BIT] = 1;
-			if (BIT == 2) {
-				item0.broadcast = false;
-				item1.broadcast = false;
+	#pragma HLS PIPELINE II=1
+	#pragma HLS LOOP_TRIPCOUNT min=1 max=1048576 avg=4096
+		if (!held_valid) {
+			TapaBankedMergeItem source;
+			if (input.try_read(source)) {
+				held_low = source;
+				held_high = source;
+				held_valid = true;
+				if (source.last) {
+					low_pending = true;
+					high_pending = true;
+				} else if (source.broadcast) {
+					held_low.destination[BIT] = 0;
+					held_high.destination[BIT] = 1;
+					if (BIT == 2) {
+						held_low.broadcast = false;
+						held_high.broadcast = false;
+					}
+					low_pending = true;
+					high_pending = true;
+				} else {
+					low_pending = !source.destination[BIT];
+					high_pending = source.destination[BIT];
+				}
 			}
-			low.write(item0);
-			high.write(item1);
-		} else if (source.destination[BIT]) {
-			high.write(source);
-		} else {
-			low.write(source);
+		}
+		if (held_valid) {
+			if (low_pending && low.try_write(held_low)) low_pending = false;
+			if (high_pending && high.try_write(held_high)) high_pending = false;
+			if (!low_pending && !high_pending) {
+				done = held_low.last;
+				held_valid = false;
+			}
 		}
 	}
 }
@@ -336,14 +351,18 @@ void tapa_merge_reduce2(tapa::istream<TapaBankedMergeItem>& input0,
 #pragma HLS PIPELINE II=1
 #pragma HLS LOOP_TRIPCOUNT min=1 max=1048576 avg=4096
 		if (!valid[0] && !ended[0]) {
-			const TapaBankedMergeItem item = input0.read();
-			if (item.last) ended[0] = true;
-			else { head[0] = item; valid[0] = true; }
+			TapaBankedMergeItem item;
+			if (input0.try_read(item)) {
+				if (item.last) ended[0] = true;
+				else { head[0] = item; valid[0] = true; }
+			}
 		}
 		if (!valid[1] && !ended[1]) {
-			const TapaBankedMergeItem item = input1.read();
-			if (item.last) ended[1] = true;
-			else { head[1] = item; valid[1] = true; }
+			TapaBankedMergeItem item;
+			if (input1.try_read(item)) {
+				if (item.last) ended[1] = true;
+				else { head[1] = item; valid[1] = true; }
+			}
 		}
 		const bool ready = (valid[0] || ended[0]) && (valid[1] || ended[1]);
 		if (!ready || (!valid[0] && !valid[1])) continue;
@@ -383,10 +402,10 @@ void tapa_merge_reduce2(tapa::istream<TapaBankedMergeItem>& input0,
 	output.write(tapa_merge_terminal());
 }
 
-// Ordinary-row EORs were broadcast only as internal empty-branch markers.
-// Keep the marker at its owning row-context leaf and remove the other seven;
-// heavy rows genuinely occupy all hash leaves and retain all eight EORs.
-void tapa_merge_flexible_filter_padding(
+// Retain the padding filter as a compatibility stage.  Owner-routed boundaries
+// no longer create padding at non-owner roots.
+template <int ROOT>
+static void tapa_merge_flexible_filter_padding_impl(
 		tapa::istream<TapaBankedMergeItem>& input,
 		tapa::ostream<TapaBankedMergeItem>& output) {
 #pragma HLS INLINE off
@@ -398,12 +417,32 @@ void tapa_merge_flexible_filter_padding(
 		if (item.last) {
 			output.write(item);
 			done = true;
-		} else if (!(item.eor && !item.heavy
-				&& item.destination != (ap_uint<3>)(item.row & 7))) {
-			output.write(item);
+		} else if (!(item.heavy && item.eor
+				&& (ap_uint<3>)ROOT == (ap_uint<3>)(item.row & 7))) {
+			TapaBankedMergeItem forwarded = item;
+			// `heavy` marks only the pre-data padding inside this fabric.  Clear
+			// it before the common ordered output stage.
+			forwarded.heavy = false;
+			output.write(forwarded);
 		}
 	}
 }
+
+#define TAPA_DEFINE_MERGE_PADDING_FILTER(ROOT) \
+	void tapa_merge_flexible_filter_padding##ROOT( \
+			tapa::istream<TapaBankedMergeItem>& input, \
+			tapa::ostream<TapaBankedMergeItem>& output) { \
+		tapa_merge_flexible_filter_padding_impl<ROOT>(input, output); \
+	}
+TAPA_DEFINE_MERGE_PADDING_FILTER(0)
+TAPA_DEFINE_MERGE_PADDING_FILTER(1)
+TAPA_DEFINE_MERGE_PADDING_FILTER(2)
+TAPA_DEFINE_MERGE_PADDING_FILTER(3)
+TAPA_DEFINE_MERGE_PADDING_FILTER(4)
+TAPA_DEFINE_MERGE_PADDING_FILTER(5)
+TAPA_DEFINE_MERGE_PADDING_FILTER(6)
+TAPA_DEFINE_MERGE_PADDING_FILTER(7)
+#undef TAPA_DEFINE_MERGE_PADDING_FILTER
 
 static ap_uint<512> tapa_merge_insert64(ap_uint<512> packet,
 		ap_uint<3> position, ap_uint<64> item) {
@@ -421,7 +460,38 @@ static ap_uint<512> tapa_merge_insert64(ap_uint<512> packet,
 	return packet;
 }
 
+using TapaMergeRowControl = ap_uint<33>;
+
+// Duplicate row metadata once, before the numerical routes diverge.  The
+// selector receives only MERGE/DIRECT row IDs and uses it as the authoritative
+// output order; the eight EOR watermarks prove that every root crossed the row.
+void tapa_merge_control_fork(
+		tapa::istream<TapaRowHeader>& input,
+		tapa::ostream<TapaRowHeader>& forwarded,
+		tapa::ostream<TapaMergeRowControl>& merge_rows) {
+#pragma HLS INLINE off
+	bool done = false;
+	while (!done) {
+#pragma HLS PIPELINE II=1
+		const TapaRowHeader header = input.read();
+		forwarded.write(header);
+		TapaMergeRowControl control = 0;
+		if (header[66]) {
+			control[32] = 1;
+			merge_rows.write(control);
+			done = true;
+		} else {
+			const ap_uint<2> mode = header.range(65, 64);
+			if (mode == ADAPT_FP32_MERGE || mode == ADAPT_FP32_DIRECT) {
+				control.range(31, 0) = header.range(31, 0);
+				merge_rows.write(control);
+			}
+		}
+	}
+}
+
 void tapa_merge_ordered_select(
+		tapa::istream<TapaMergeRowControl>& merge_rows,
 		tapa::istream<TapaBankedMergeItem>& input0,
 		tapa::istream<TapaBankedMergeItem>& input1,
 		tapa::istream<TapaBankedMergeItem>& input2,
@@ -438,169 +508,149 @@ void tapa_merge_ordered_select(
 #pragma HLS ARRAY_PARTITION variable=head complete
 #pragma HLS ARRAY_PARTITION variable=valid complete
 #pragma HLS ARRAY_PARTITION variable=ended complete
-	for (int bank = 0; bank < 8; ++bank) {
+	for (int root = 0; root < 8; ++root) {
 #pragma HLS UNROLL
-		valid[bank] = false;
-		ended[bank] = false;
+		valid[root] = false;
+		ended[root] = false;
 	}
-	bool have_active_row = false;
-	bool have_active_bank = false;
-	id_t active_row = 0;
-	bool active_heavy = false;
-	ap_uint<3> active_bank = 0;
-	ap_uint<8> active_mask = 0;
-	while (!(ended[0] && ended[1] && ended[2] && ended[3]
-			&& ended[4] && ended[5] && ended[6] && ended[7])) {
-#pragma HLS PIPELINE II=1
-#pragma HLS LOOP_TRIPCOUNT min=1 max=1048576 avg=4096
-#define TAPA_MERGE_REFILL(B, STREAM) \
-		if (!valid[B] && !ended[B]) { \
-			const TapaBankedMergeItem item = STREAM.read(); \
-			if (item.last) ended[B] = true; \
-			else { head[B] = item; valid[B] = true; } \
+	TapaMergeRowControl control = 0;
+	bool control_valid = false;
+	bool control_terminal = false;
+	ap_uint<8> eor_mask = 0;
+	id_t eor_products = 0;
+	ap_uint<2> eor_errors = 0;
+	bool eor_products_valid = false;
+	bool done = false;
+	while (!done) {
+	#pragma HLS PIPELINE II=1
+	#pragma HLS LOOP_TRIPCOUNT min=1 max=1048576 avg=4096
+#define TAPA_SELECTOR_REFILL(ROOT, STREAM) \
+		if (!valid[ROOT] && !ended[ROOT]) { \
+			TapaBankedMergeItem next; \
+			if (STREAM.try_read(next)) { \
+				if (next.last) ended[ROOT] = true; \
+				else { head[ROOT] = next; valid[ROOT] = true; } \
+			} \
 		}
-		TAPA_MERGE_REFILL(0, input0)
-		TAPA_MERGE_REFILL(1, input1)
-		TAPA_MERGE_REFILL(2, input2)
-		TAPA_MERGE_REFILL(3, input3)
-		TAPA_MERGE_REFILL(4, input4)
-		TAPA_MERGE_REFILL(5, input5)
-		TAPA_MERGE_REFILL(6, input6)
-		TAPA_MERGE_REFILL(7, input7)
-#undef TAPA_MERGE_REFILL
-		const bool any_valid = valid[0] || valid[1] || valid[2] || valid[3]
-			|| valid[4] || valid[5] || valid[6] || valid[7];
-		if (!any_valid) continue;
-		if (!have_active_row) {
-			if (have_active_bank) {
-				active_heavy = head[(unsigned)active_bank].heavy;
-				active_mask = active_heavy ? ap_uint<8>(0xff)
-					: (ap_uint<8>)(1 << active_bank);
-				have_active_row = true;
-				have_active_bank = false;
-				continue;
-			}
-			ap_uint<35> row_key[8];
-#pragma HLS ARRAY_PARTITION variable=row_key complete
-			for (int bank = 0; bank < 8; ++bank) {
-#pragma HLS UNROLL
-				ap_uint<35> key = 0;
-				key.range(34, 3) = head[bank].row;
-				key.range(2, 0) = bank;
-				row_key[bank] = valid[bank] ? key : ~ap_uint<35>(0);
-			}
-			const ap_uint<35> min01 = row_key[0] < row_key[1]
-				? row_key[0] : row_key[1];
-			const ap_uint<35> min23 = row_key[2] < row_key[3]
-				? row_key[2] : row_key[3];
-			const ap_uint<35> min45 = row_key[4] < row_key[5]
-				? row_key[4] : row_key[5];
-			const ap_uint<35> min67 = row_key[6] < row_key[7]
-				? row_key[6] : row_key[7];
-			const ap_uint<35> min03 = min01 < min23 ? min01 : min23;
-			const ap_uint<35> min47 = min45 < min67 ? min45 : min67;
-			const ap_uint<35> minimum = min03 < min47 ? min03 : min47;
-			active_row = minimum.range(34, 3);
-			active_bank = minimum.range(2, 0);
-			have_active_bank = true;
-			continue;
-		}
+		TAPA_SELECTOR_REFILL(0, input0)
+		TAPA_SELECTOR_REFILL(1, input1)
+		TAPA_SELECTOR_REFILL(2, input2)
+		TAPA_SELECTOR_REFILL(3, input3)
+		TAPA_SELECTOR_REFILL(4, input4)
+		TAPA_SELECTOR_REFILL(5, input5)
+		TAPA_SELECTOR_REFILL(6, input6)
+		TAPA_SELECTOR_REFILL(7, input7)
+#undef TAPA_SELECTOR_REFILL
 
-		ap_uint<14> key[8];
-#pragma HLS ARRAY_PARTITION variable=key complete
-		for (int bank = 0; bank < 8; ++bank) {
-#pragma HLS UNROLL
-			// A ROW_CONTEXT row exists only in its selected physical root.  A
-			// HEAVY row inserts EOR into all roots, and the per-root reducers keep
-			// row order.  Therefore active_mask alone proves row membership; a
-			// redundant 32-bit equality here was the 7.953-ns selector path.
-			const bool belongs = valid[bank] && active_mask[bank];
-			key[bank] = belongs
-				? (head[bank].eor ? (ap_uint<14>)(1 << 13)
-					: (ap_uint<14>)(head[bank].col >> 3))
-				: ~ap_uint<14>(0);
+		if (!control_valid && !control_terminal) {
+			TapaMergeRowControl next_control;
+			if (merge_rows.try_read(next_control)) {
+				if (next_control[32]) control_terminal = true;
+				else { control = next_control; control_valid = true; }
+			}
 		}
-		const ap_uint<14> min01 = key[0] < key[1] ? key[0] : key[1];
-		const ap_uint<14> min23 = key[2] < key[3] ? key[2] : key[3];
-		const ap_uint<14> min45 = key[4] < key[5] ? key[4] : key[5];
-		const ap_uint<14> min67 = key[6] < key[7] ? key[6] : key[7];
-		const ap_uint<14> min03 = min01 < min23 ? min01 : min23;
-		const ap_uint<14> min47 = min45 < min67 ? min45 : min67;
-		const ap_uint<14> minimum_key = min03 < min47 ? min03 : min47;
-		TapaMergeSparsePacket packet;
-		packet.row = active_row;
-		packet.items = 0;
-		packet.mask = 0;
-		packet.products = 0;
-		packet.errors = 0;
-		packet.eor = minimum_key[13];
-		packet.heavy = active_heavy;
-		packet.last = false;
-		if (packet.eor) {
-			ap_uint<8> consume_mask = 0;
-			for (int bank = 0; bank < 8; ++bank) {
-#pragma HLS UNROLL
-				consume_mask[bank] = valid[bank] && active_mask[bank]
-					&& head[bank].eor;
-				if (consume_mask[bank]) {
-					packet.errors |= head[bank].errors;
-					if (packet.products == 0)
-						packet.products = head[bank].products;
-					else if (packet.products != head[bank].products)
-						packet.errors |= ap_uint<2>(2);
-					valid[bank] = false;
+		const bool all_ended = ended[0] && ended[1] && ended[2] && ended[3]
+			&& ended[4] && ended[5] && ended[6] && ended[7];
+		if (control_terminal && !control_valid) {
+			if (all_ended) {
+				TapaMergeSparsePacket terminal;
+				terminal.row = 0;
+				terminal.items = 0;
+				terminal.mask = 0;
+				terminal.products = 0;
+				terminal.errors = 0;
+				terminal.eor = false;
+				terminal.heavy = false;
+				terminal.last = true;
+				output.write(terminal);
+				done = true;
+			} else {
+				// Owner-only row completion can leave non-owner EOR watermarks in
+				// front of the terminal tokens.  Drain them so every root can reach
+				// its terminal marker after the final row control is consumed.
+				for (int root = 0; root < 8; ++root) {
+				#pragma HLS UNROLL
+					if (valid[root]) valid[root] = false;
 				}
 			}
-			const ap_uint<4> eor_count = tapa_popcount8(consume_mask);
-			if (eor_count != (active_heavy ? ap_uint<4>(8) : ap_uint<4>(1)))
-				packet.errors |= ap_uint<2>(2);
-			output.write(packet);
-			have_active_row = false;
 			continue;
 		}
-		const ap_uint<13> quotient = minimum_key.range(12, 0);
-		bool select[8];
-#pragma HLS ARRAY_PARTITION variable=select complete
-		for (int bank = 0; bank < 8; ++bank) {
-#pragma HLS UNROLL
-			select[bank] = valid[bank] && active_mask[bank]
-				&& !head[bank].eor
-				&& (ap_uint<13>)(head[bank].col >> 3) == quotient;
-		}
-		const ap_uint<3> salt = (quotient ^ (quotient >> 3)) & 7;
-		for (int low = 0; low < 8; ++low) {
-#pragma HLS UNROLL
-			const ap_uint<3> bank = active_heavy
-				? (ap_uint<3>)low ^ salt : active_bank;
-			const bool found = select[(unsigned)bank]
-				&& (active_heavy
-					? (ap_uint<3>)(head[(unsigned)bank].col & 7)
-						== (ap_uint<3>)low
-					: low == 0);
-			if (found) {
-				ap_uint<64> item = 0;
-				item.range(31, 0) = head[(unsigned)bank].col;
-				item.range(63, 32) = head[(unsigned)bank].value;
-				packet.items.range(low * 64 + 63, low * 64) = item;
-				packet.mask[low] = 1;
+		if (!control_valid) continue;
+		const id_t expected_row = control.range(31, 0);
+		const ap_uint<3> owner = expected_row & 7;
+
+		ap_uint<8> next_eor_mask = eor_mask;
+		id_t next_eor_products = eor_products;
+		ap_uint<2> next_eor_errors = eor_errors;
+		bool next_eor_products_valid = eor_products_valid;
+		for (int root = 0; root < 8; ++root) {
+	#pragma HLS UNROLL
+			// A pipelined row transition can retain an EOR that contributed to
+			// the previous iteration's complete mask.  Retire that monotonic
+			// watermark here so it cannot hide the next row on this root.
+			if (valid[root] && head[root].row < expected_row) {
+				if (!head[root].eor) next_eor_errors |= ap_uint<2>(2);
+				valid[root] = false;
+			} else if (valid[root] && head[root].row == expected_row
+					&& head[root].eor && !next_eor_mask[root]) {
+				if (!next_eor_products_valid) {
+					next_eor_products = head[root].products;
+					next_eor_products_valid = true;
+				} else if (next_eor_products != head[root].products) {
+					next_eor_errors |= ap_uint<2>(2);
+				}
+				next_eor_errors |= head[root].errors;
+				next_eor_mask[root] = 1;
+				valid[root] = false;
 			}
 		}
-		for (int bank = 0; bank < 8; ++bank) {
-#pragma HLS UNROLL
-			if (select[bank]) valid[bank] = false;
+		eor_mask = next_eor_mask;
+		eor_products = next_eor_products;
+		eor_errors = next_eor_errors;
+		eor_products_valid = next_eor_products_valid;
+
+		if (valid[(unsigned)owner]
+				&& head[(unsigned)owner].row == expected_row
+				&& !head[(unsigned)owner].eor) {
+			const TapaBankedMergeItem item = head[(unsigned)owner];
+			valid[(unsigned)owner] = false;
+			TapaMergeSparsePacket packet;
+			packet.row = expected_row;
+			packet.items = 0;
+			packet.mask = 0;
+			packet.products = item.products;
+			packet.errors = item.errors;
+			packet.eor = false;
+			packet.heavy = false;
+			packet.last = false;
+			ap_uint<64> packed = 0;
+			packed.range(31, 0) = item.col;
+			packed.range(63, 32) = item.value;
+			const ap_uint<3> lane = item.col & 7;
+			packet.items = tapa_merge_insert64(packet.items, lane, packed);
+			packet.mask[lane] = 1;
+			output.write(packet);
+			// Numerical tokens and all eight source boundaries for a row are routed
+			// exclusively to owner=row&7.  The owner's reduced EOR is ordered after
+			// all numerical data for this row and closes it without cross-root waits.
+		} else if (next_eor_mask[(unsigned)owner]) {
+			TapaMergeSparsePacket packet;
+			packet.row = expected_row;
+			packet.items = 0;
+			packet.mask = 0;
+			packet.products = next_eor_products;
+			packet.errors = next_eor_errors;
+			packet.eor = true;
+			packet.heavy = false;
+			packet.last = false;
+			output.write(packet);
+			control_valid = false;
+			eor_mask = 0;
+			eor_products = 0;
+			eor_errors = 0;
+			eor_products_valid = false;
 		}
-		output.write(packet);
 	}
-	TapaMergeSparsePacket terminal;
-	terminal.row = 0;
-	terminal.items = 0;
-	terminal.mask = 0;
-	terminal.products = 0;
-	terminal.errors = 0;
-	terminal.eor = false;
-	terminal.heavy = false;
-	terminal.last = true;
-	output.write(terminal);
 }
 
 void tapa_merge_ordered_compact(tapa::istream<TapaMergeSparsePacket>& input,

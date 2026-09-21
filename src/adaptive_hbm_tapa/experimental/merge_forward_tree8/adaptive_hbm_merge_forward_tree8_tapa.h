@@ -12,6 +12,11 @@ using id_t = std::uint32_t;
 // row[79:48], context[82:80], generation[90:83], exit level[92:91],
 // EOR[93], allocation sequence[109:94].
 using MergeForwardTree8Token = ap_uint<129>;
+// Matched item[127:0], left FP32[159:128], right FP32[191:160], terminal[192].
+using MergeForwardTree8PairToken = ap_uint<193>;
+// Fixed-rate pair: item/operands[191:0], valid[192], terminal[193],
+// bilateral[194].  Unilateral items bypass the FP adder unchanged.
+using MergeForwardTree8FixedPairToken = ap_uint<195>;
 
 void adaptive_hbm_merge_forward_tree8_tapa(
 		tapa::mmap<const ap_uint<128> > leaf0, id_t count0,

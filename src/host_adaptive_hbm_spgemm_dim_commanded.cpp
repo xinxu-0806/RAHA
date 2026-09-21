@@ -23,6 +23,34 @@ constexpr uint32_t kRowPersistentCommandMagic = 0x52504331U;
 bool g_dim_row_persistent_whole_row = false;
 adaptive_host::GlobalMode g_dim_host_selected_mode = adaptive_host::MERGE_ONLY;
 
+struct DimRowAnalysisComparison {
+	bool valid = false;
+	bool exact_selected = false;
+	double lightweight_ms = 0.0;
+	double exact_ms = 0.0;
+	double route_agreement = 1.0;
+	double product_weighted_agreement = 1.0;
+	uint64_t candidate_rows = 0;
+	uint64_t candidate_products = 0;
+	uint64_t agreeing_rows = 0;
+	uint64_t agreeing_products = 0;
+	uint64_t lightweight_empty_rows = 0;
+	uint64_t lightweight_direct_rows = 0;
+	uint64_t lightweight_merge_rows = 0;
+	uint64_t lightweight_dense_rows = 0;
+	uint64_t exact_empty_rows = 0;
+	uint64_t exact_direct_rows = 0;
+	uint64_t exact_merge_rows = 0;
+	uint64_t exact_dense_rows = 0;
+	uint64_t exact_symbolic_entries = 0;
+	uint64_t exact_distinct_columns = 0;
+};
+
+DimRowAnalysisComparison g_dim_row_analysis;
+adaptive_host::Plan g_dim_lightweight_plan;
+adaptive_host::Plan g_dim_exact_plan;
+std::vector<uint8_t> g_dim_capacity_forced_dense;
+
 struct DimTileMeta {
 	uint32_t window = 0;
 	uint32_t width = 0;
@@ -162,63 +190,225 @@ static Beat512 dim_make_command(id_t task_base, id_t rowptr_base,
 	return command;
 }
 
+static bool dim_env_enabled(const char* name) {
+	const char* value = std::getenv(name);
+	if (value == nullptr || *value == '\0') return false;
+	const std::string normalized = lower(value);
+	return normalized != "0" && normalized != "false"
+		&& normalized != "off" && normalized != "no";
+}
+
+static void dim_apply_deployment_policy(adaptive_host::Plan* plan,
+		double dense_work_fraction) {
+	const uint64_t routed_rows = static_cast<uint64_t>(plan->merge_rows)
+		+ static_cast<uint64_t>(plan->dense_rows);
+	const double dense_row_fraction = routed_rows == 0 ? 0.0
+		: static_cast<double>(plan->dense_rows)
+			/ static_cast<double>(routed_rows);
+	const auto deployment_decision = rowpersistent_selector_policy::decide(
+		dense_work_fraction, dense_row_fraction,
+		plan->merge_rows, plan->dense_rows);
+	const char* allow_uncalibrated
+		= std::getenv("ADAPT_ENABLE_UNCALIBRATED_DENSE");
+	const bool calibrated_merge_gate = allow_uncalibrated == nullptr
+		|| std::strcmp(allow_uncalibrated, "0") == 0;
+	if (!calibrated_merge_gate) return;
+	if (deployment_decision == rowpersistent_selector_policy::kRowAdaptive) {
+		plan->mode = adaptive_host::ADAPTIVE;
+		plan->model_mode = adaptive_host::ADAPTIVE;
+		plan->decision_reason
+			= "rowpersistent-robust-v3-validation-adaptive";
+	} else if (deployment_decision
+			== rowpersistent_selector_policy::kDenseOnly) {
+		plan->mode = adaptive_host::DENSE_ONLY;
+		plan->model_mode = adaptive_host::DENSE_ONLY;
+		plan->decision_reason
+			= "rowpersistent-robust-v3-validation-dense-only";
+	} else {
+		plan->mode = adaptive_host::MERGE_ONLY;
+		plan->model_mode = adaptive_host::MERGE_ONLY;
+		plan->predicted_adaptive_gain_cycles = 0.0;
+		plan->decision_reason
+			= "rowpersistent-robust-v3-validation-merge-only";
+	}
+}
+
+static uint64_t dim_row_products(const Csr& matrix, id_t row) {
+	uint64_t products = 0;
+	for (id_t pos = matrix.rowptr[row]; pos < matrix.rowptr[row + 1]; ++pos) {
+		const id_t b_row = matrix.col[pos];
+		products += matrix.rowptr[b_row + 1] - matrix.rowptr[b_row];
+	}
+	return products;
+}
+
+static void dim_finalize_row_analysis_comparison(const Csr& matrix) {
+	if (!g_dim_row_analysis.valid) return;
+	DimRowAnalysisComparison& result = g_dim_row_analysis;
+	result.candidate_rows = result.candidate_products = 0;
+	result.agreeing_rows = result.agreeing_products = 0;
+	result.lightweight_empty_rows = result.lightweight_direct_rows = 0;
+	result.lightweight_merge_rows = result.lightweight_dense_rows = 0;
+	result.exact_empty_rows = result.exact_direct_rows = 0;
+	result.exact_merge_rows = result.exact_dense_rows = 0;
+	for (id_t row = 0; row < matrix.rows; ++row) {
+		uint32_t lightweight = g_dim_lightweight_plan.route.at(row);
+		uint32_t exact = g_dim_exact_plan.route.at(row);
+		if (g_dim_capacity_forced_dense.at(row) != 0) {
+			if (lightweight >= 2) lightweight = 3;
+			if (exact >= 2) exact = 3;
+		}
+		if (lightweight == 0) ++result.lightweight_empty_rows;
+		else if (lightweight == 1) ++result.lightweight_direct_rows;
+		else if (lightweight == 2) ++result.lightweight_merge_rows;
+		else ++result.lightweight_dense_rows;
+		if (exact == 0) ++result.exact_empty_rows;
+		else if (exact == 1) ++result.exact_direct_rows;
+		else if (exact == 2) ++result.exact_merge_rows;
+		else ++result.exact_dense_rows;
+		if (lightweight < 2 && exact < 2) continue;
+		const uint64_t products = dim_row_products(matrix, row);
+		++result.candidate_rows;
+		result.candidate_products += products;
+		if (lightweight == exact) {
+			++result.agreeing_rows;
+			result.agreeing_products += products;
+		}
+	}
+	result.route_agreement = result.candidate_rows == 0 ? 1.0
+		: static_cast<double>(result.agreeing_rows) / result.candidate_rows;
+	result.product_weighted_agreement
+		= result.candidate_products == 0 ? 1.0
+		: static_cast<double>(result.agreeing_products)
+			/ result.candidate_products;
+}
+
+static std::string dim_row_analysis_csv_suffix() {
+	const DimRowAnalysisComparison& result = g_dim_row_analysis;
+	std::ostringstream stream;
+	stream << ',' << (result.exact_selected ? "exact" : "lightweight")
+		<< ',' << result.lightweight_ms << ',' << result.exact_ms
+		<< ',' << result.route_agreement
+		<< ',' << result.product_weighted_agreement
+		<< ',' << result.candidate_rows << ',' << result.candidate_products
+		<< ',' << result.agreeing_rows << ',' << result.agreeing_products
+		<< ',' << result.lightweight_empty_rows
+		<< ',' << result.lightweight_direct_rows
+		<< ',' << result.lightweight_merge_rows
+		<< ',' << result.lightweight_dense_rows
+		<< ',' << result.exact_empty_rows << ',' << result.exact_direct_rows
+		<< ',' << result.exact_merge_rows << ',' << result.exact_dense_rows
+		<< ',' << result.exact_symbolic_entries
+		<< ',' << result.exact_distinct_columns;
+	return stream.str();
+}
+
 static adaptive_host::Plan dim_choose_whole_row_routes(const Csr& matrix) {
 	adaptive_host::LightSelectorConfig config;
 	config.row_local_dense = true;
 	config.allow_segmented_dense = true;
+	std::string light_experiment = "baseline";
+	if (const char* value = std::getenv("ADAPT_LIGHT_EXPERIMENT"))
+		light_experiment = lower(value);
+	if (light_experiment == "hll_guard1024") {
+		config.sampled_dense_min_products = 1024;
+	} else if (light_experiment == "hll_q25") {
+		config.sampled_compression_quantile = 0.25;
+	} else if (light_experiment == "hll_refine") {
+		config.exact_refine_sampled_dense = true;
+	} else if (light_experiment == "hll_refine1024") {
+		config.exact_refine_sampled_dense = true;
+		config.exact_refine_max_products = 1023;
+	} else if (light_experiment != "baseline") {
+		throw std::runtime_error("unknown ADAPT_LIGHT_EXPERIMENT: "
+			+ light_experiment);
+	}
 	if (std::getenv("ADAPT_LIGHT_NO_SAMPLING") != nullptr)
 		config.enable_sampling = false;
-	adaptive_host::LightSelectorReport report;
-	adaptive_host::Plan plan = adaptive_host::choose_light_plan(
-		matrix.rowptr, matrix.col, matrix.cols, config, &report);
+	adaptive_host::LightSelectorReport lightweight_report;
+	adaptive_host::ExactSelectorReport exact_report;
+	const bool exact_selected = dim_env_enabled("ADAPT_EXACT_ROW_ANALYSIS");
+	const auto run_lightweight = [&]() {
+		const auto begin = Clock::now();
+		g_dim_lightweight_plan = adaptive_host::choose_light_plan(
+			matrix.rowptr, matrix.col, matrix.cols, config,
+			&lightweight_report);
+		dim_apply_deployment_policy(&g_dim_lightweight_plan,
+			lightweight_report.dense_work_fraction);
+		return std::chrono::duration<double, std::milli>(
+			Clock::now() - begin).count();
+	};
+	const auto run_exact = [&]() {
+		const auto begin = Clock::now();
+		g_dim_exact_plan = adaptive_host::choose_exact_plan(
+			matrix.rowptr, matrix.col, matrix.cols, config, &exact_report);
+		dim_apply_deployment_policy(&g_dim_exact_plan,
+			exact_report.dense_work_fraction);
+		return std::chrono::duration<double, std::milli>(
+			Clock::now() - begin).count();
+	};
 
-	// The row classifier exposes every plausible DENSE island.  The generated
-	// matrix-level policy was fit only on the 38-matrix representative
-	// validation set; three explicit exclusions are recorded and held-out test
-	// results were unavailable.  It changes only the global execution mode:
-	// the already computed per-row routes remain the ADAPTIVE implementation.
+	g_dim_row_analysis = DimRowAnalysisComparison{};
+	g_dim_row_analysis.valid = true;
+	g_dim_row_analysis.exact_selected = exact_selected;
+	// Measure the selected method first so its reported overhead sees the same
+	// cold input state as a production invocation.  The other pass exists only
+	// to report selection agreement and never contributes route metadata.
+	if (exact_selected) {
+		g_dim_row_analysis.exact_ms = run_exact();
+		g_dim_row_analysis.lightweight_ms = run_lightweight();
+	} else {
+		g_dim_row_analysis.lightweight_ms = run_lightweight();
+		g_dim_row_analysis.exact_ms = run_exact();
+	}
+	g_dim_row_analysis.exact_symbolic_entries
+		= exact_report.symbolic_entries;
+	g_dim_row_analysis.exact_distinct_columns
+		= exact_report.distinct_columns;
+	g_dim_capacity_forced_dense.assign(matrix.rows, 0);
+	dim_finalize_row_analysis_comparison(matrix);
+	const adaptive_host::Plan& plan = exact_selected
+		? g_dim_exact_plan : g_dim_lightweight_plan;
+	const double dense_work_fraction = exact_selected
+		? exact_report.dense_work_fraction
+		: lightweight_report.dense_work_fraction;
 	const uint64_t routed_rows = static_cast<uint64_t>(plan.merge_rows)
 		+ static_cast<uint64_t>(plan.dense_rows);
 	const double dense_row_fraction = routed_rows == 0 ? 0.0
 		: static_cast<double>(plan.dense_rows)
 			/ static_cast<double>(routed_rows);
-	const auto deployment_decision = rowpersistent_selector_policy::decide(
-		report.dense_work_fraction, dense_row_fraction,
-		plan.merge_rows, plan.dense_rows);
-	const char* allow_uncalibrated =
-		std::getenv("ADAPT_ENABLE_UNCALIBRATED_DENSE");
-	const bool calibrated_merge_gate = allow_uncalibrated == nullptr
-		|| std::strcmp(allow_uncalibrated, "0") == 0;
-	if (calibrated_merge_gate) {
-		if (deployment_decision == rowpersistent_selector_policy::kRowAdaptive) {
-			plan.mode = adaptive_host::ADAPTIVE;
-			plan.model_mode = adaptive_host::ADAPTIVE;
-			plan.decision_reason
-				= "rowpersistent-robust-v3-validation-adaptive";
-		} else if (deployment_decision
-				== rowpersistent_selector_policy::kDenseOnly) {
-			plan.mode = adaptive_host::DENSE_ONLY;
-			plan.model_mode = adaptive_host::DENSE_ONLY;
-			plan.decision_reason
-				= "rowpersistent-robust-v3-validation-dense-only";
-		} else {
-			plan.mode = adaptive_host::MERGE_ONLY;
-			plan.model_mode = adaptive_host::MERGE_ONLY;
-			plan.predicted_adaptive_gain_cycles = 0.0;
-			plan.decision_reason
-				= "rowpersistent-robust-v3-validation-merge-only";
-		}
-	}
-	std::cout << "whole_row_selector mode=" << global_mode_name(plan.mode)
+	std::cout << "whole_row_selector analysis="
+		<< (exact_selected ? "exact" : "lightweight")
+		<< " light_experiment=" << light_experiment
+		<< " mode=" << global_mode_name(plan.mode)
 		<< " reason=" << plan.decision_reason
 		<< " policy_sha=" << rowpersistent_selector_policy::kPolicySha256
 		<< " route(merge,dense)=(" << plan.merge_rows << ','
-		<< plan.dense_rows << ") sampled_rows=" << report.sampled_rows
-		<< " sampled_products=" << report.sampled_products
-		<< " ambiguous_rows=" << report.ambiguous_rows
-		<< " hll_entries=" << report.hll_build_entries
-		<< " dense_work_fraction=" << report.dense_work_fraction
+		<< plan.dense_rows << ") sampled_rows="
+		<< lightweight_report.sampled_rows
+		<< " sampled_products=" << lightweight_report.sampled_products
+		<< " ambiguous_rows=" << lightweight_report.ambiguous_rows
+		<< " hll_entries=" << lightweight_report.hll_build_entries
+		<< " exact_refine_rows=" << lightweight_report.exact_refine_rows
+		<< " exact_refine_entries="
+		<< lightweight_report.exact_refine_entries
+		<< " dense_work_fraction=" << dense_work_fraction
 		<< " dense_row_fraction=" << dense_row_fraction << '\n';
+	std::cout << "row_analysis_comparison lightweight_ms="
+		<< g_dim_row_analysis.lightweight_ms
+		<< " exact_ms=" << g_dim_row_analysis.exact_ms
+		<< " candidate_rows=" << g_dim_row_analysis.candidate_rows
+		<< " route_agreement=" << g_dim_row_analysis.route_agreement
+		<< " product_weighted_agreement="
+		<< g_dim_row_analysis.product_weighted_agreement
+		<< " lightweight_route(merge,dense)=("
+		<< g_dim_row_analysis.lightweight_merge_rows << ','
+		<< g_dim_row_analysis.lightweight_dense_rows << ')'
+		<< " exact_route(merge,dense)=("
+		<< g_dim_row_analysis.exact_merge_rows << ','
+		<< g_dim_row_analysis.exact_dense_rows << ')'
+		<< " exact_symbolic_entries=" << exact_report.symbolic_entries
+		<< '\n';
 	return plan;
 }
 
@@ -529,6 +719,7 @@ static DimSuperbatch dim_pack_rowmajor_range(const Csr& matrix,
 		}
 		if (locked_merge_fragment) {
 			++capacity_locked_logical_rows;
+			g_dim_capacity_forced_dense.at(row_begin + local_row) = 1;
 			if (effective_plan.route.at(row_begin + local_row) != 3) {
 				effective_plan.route[row_begin + local_row] = 3;
 				++capacity_promoted_rows;
@@ -989,7 +1180,8 @@ static void dim_execute_superbatch(const Csr& matrix,
 			<< ',' << batch.products << ',' << stats[9] << ',' << stats[3]
 			<< ',' << stats[4] << ",1," << batch.default_merge_rows << ','
 			<< batch.default_dense_rows << ',' << batch.default_merge_products
-			<< ',' << batch.default_dense_products << ",-1,0\n";
+			<< ',' << batch.default_dense_products << ",-1,0"
+			<< dim_row_analysis_csv_suffix() << '\n';
 		std::cout << "dim_superbatch=" << superbatch_index
 			<< " mode=" << total.name
 			<< " commands=" << batch.commands.size()
@@ -1052,12 +1244,17 @@ int ADAPT_DIM_HOST_MAIN(int argc, char** argv) {
 		if (g_dim_row_persistent_whole_row) {
 			const auto selector_begin = Clock::now();
 			whole_row_plan = dim_choose_whole_row_routes(matrix);
-			selector_ms = std::chrono::duration<double, std::milli>(
+			const double selector_comparison_wall_ms
+				= std::chrono::duration<double, std::milli>(
 				Clock::now() - selector_begin).count();
+			selector_ms = g_dim_row_analysis.exact_selected
+				? g_dim_row_analysis.exact_ms
+				: g_dim_row_analysis.lightweight_ms;
 			g_dim_host_selected_mode = whole_row_plan.mode;
 			std::cout << "row_persistent_whole_row=1 selector_unit=logical_row "
 				"fragment_order=row-major kernel_launches_due_to_N=0 selector_ms="
-				<< selector_ms << '\n';
+				<< selector_ms << " comparison_wall_ms="
+				<< selector_comparison_wall_ms << '\n';
 		}
 		const ScalableIndex index = build_scalable_index(matrix);
 		const bool dry_run = lower(argv[2]) == "dry-run";
@@ -1067,7 +1264,16 @@ int ADAPT_DIM_HOST_MAIN(int argc, char** argv) {
 			"kernel_ms,d2h_ms,verification_ms,products,output_nnz,"
 			"merge_rows,dense_rows,verified,default_merge_rows,"
 			"default_dense_rows,default_merge_products,"
-			"default_dense_products,sample_index,selector_ms\n";
+			"default_dense_products,sample_index,selector_ms,"
+			"row_analysis_mode,lightweight_analysis_ms,exact_analysis_ms,"
+			"route_agreement,product_weighted_agreement,"
+			"agreement_candidate_rows,agreement_candidate_products,"
+			"agreement_rows,agreement_products,"
+			"lightweight_empty_rows,lightweight_direct_rows,"
+			"lightweight_merge_rows,lightweight_dense_rows,"
+			"exact_empty_rows,exact_direct_rows,exact_merge_rows,"
+			"exact_dense_rows,exact_symbolic_entries,"
+			"exact_distinct_columns\n";
 
 		std::vector<std::pair<std::string, ForceMode>> modes = dim_modes();
 		std::vector<DimModeTotal> totals;
@@ -1188,10 +1394,12 @@ int ADAPT_DIM_HOST_MAIN(int argc, char** argv) {
 							- tile.packed.row_task_ptr[local_row];
 						const id_t global_row = tile.row_begin + local_row;
 						if (task_count > 1
-								&& (route_word & kScalableCapacityLock) != 0
-								&& effective_plan.route.at(global_row) != 3) {
-							effective_plan.route[global_row] = 3;
-							++capacity_promoted_rows;
+								&& (route_word & kScalableCapacityLock) != 0) {
+							g_dim_capacity_forced_dense.at(global_row) = 1;
+							if (effective_plan.route.at(global_row) != 3) {
+								effective_plan.route[global_row] = 3;
+								++capacity_promoted_rows;
+							}
 						}
 					}
 					if (capacity_promoted_rows != 0)
@@ -1219,8 +1427,26 @@ int ADAPT_DIM_HOST_MAIN(int argc, char** argv) {
 			}
 		}
 		flush();
+		if (g_dim_row_persistent_whole_row)
+			dim_finalize_row_analysis_comparison(matrix);
+		if (g_dim_row_persistent_whole_row)
+			csv << "ANALYSIS," << kWindowColumns
+				<< ",row_analysis,0," << matrix.rows << ',' << reps
+				<< ",0,0,0,0,0,0,0,0,0,1,0,0,0,0,-1," << selector_ms
+				<< dim_row_analysis_csv_suffix() << '\n';
 
 		if (dry_run) {
+			if (g_dim_row_persistent_whole_row)
+				std::cout << "row_analysis_final route_agreement="
+					<< g_dim_row_analysis.route_agreement
+					<< " product_weighted_agreement="
+					<< g_dim_row_analysis.product_weighted_agreement
+					<< " lightweight_route(merge,dense)=("
+					<< g_dim_row_analysis.lightweight_merge_rows << ','
+					<< g_dim_row_analysis.lightweight_dense_rows << ')'
+					<< " exact_route(merge,dense)=("
+					<< g_dim_row_analysis.exact_merge_rows << ','
+					<< g_dim_row_analysis.exact_dense_rows << ")\n";
 			std::cout << "DIMENSION_COMMAND_DRY_RUN: PASS superbatches="
 				<< superbatch_index << '\n';
 			return 0;
@@ -1232,7 +1458,8 @@ int ADAPT_DIM_HOST_MAIN(int argc, char** argv) {
 					<< ",0,0,0,0,0,0,1," << total.default_merge_rows << ','
 					<< total.default_dense_rows << ','
 					<< total.default_merge_products << ','
-					<< total.default_dense_products << ',' << rep << ",0\n";
+					<< total.default_dense_products << ',' << rep << ",0"
+					<< dim_row_analysis_csv_suffix() << '\n';
 			csv << "TOTAL," << kWindowColumns << ',' << total.name << ','
 				<< total.commands << ',' << total.rows << ',' << reps << ','
 				<< total.packing_ms << ',' << total.h2d_ms << ','
@@ -1242,7 +1469,8 @@ int ADAPT_DIM_HOST_MAIN(int argc, char** argv) {
 				<< total.dense_rows << ",1," << total.default_merge_rows << ','
 				<< total.default_dense_rows << ','
 				<< total.default_merge_products << ','
-				<< total.default_dense_products << ",-1," << selector_ms << '\n';
+				<< total.default_dense_products << ",-1," << selector_ms
+				<< dim_row_analysis_csv_suffix() << '\n';
 			std::cout << "dimension_whole mode=" << total.name
 				<< " kernel_samples_ms=[";
 			for (unsigned rep = 0; rep < reps; ++rep) {

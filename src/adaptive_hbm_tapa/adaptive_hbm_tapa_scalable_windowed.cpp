@@ -399,7 +399,7 @@ static void tapa_store_row_packet(
 	.invoke(tapa_merge_reduce2, merge_split2[A], merge_split2[B], \
 		merge_stage2[O])
 #define TAPA_INVOKE_FLEX_FILTER(I) \
-	.invoke(tapa_merge_flexible_filter_padding, merge_stage2[I], \
+	.invoke(tapa_merge_flexible_filter_padding##I, merge_stage2[I], \
 		merge_reduced[I])
 
 static ap_uint<16> tapa_min8_local16(ap_uint<16> value0, ap_uint<16> value1,
@@ -1066,7 +1066,8 @@ static float tapa_sum_local(const float value[kTapaLocalMergeWays]) {
 // packet banks, allowing all heads to be read independently.  One unique
 // column is produced per cycle; a base-8 hierarchy therefore needs at most
 // three passes for the current 256-run bound instead of up to eight binary
-// passes.  Zero cancellations remain explicit until the central global merge.
+// passes.  Zero cancellations remain explicit through the local hierarchy;
+// the post-local adapter removes them before the global tree.
 // The ping-pong stores use different implementations.  The role swaps after
 // each pass, therefore keep that role compile-time-visible to HLS; otherwise
 // it merges the formal arrays and loses the intended BRAM/URAM split.
@@ -1150,6 +1151,8 @@ static id_t tapa_local_merge_emit(
 				tapa_sum_local(contribution)));
 		if (pending_count == 7) {
 			if (emit_stream) {
+				// A blocking commit makes replacement atomic in synthesized RTL:
+				// the held packet remains live until the downstream accepts it.
 				if (held_valid) output.write(held_packet);
 				held_packet = 0;
 				held_packet.range(511, 0) = tapa_expand_merge_packet(pending);
@@ -1242,10 +1245,20 @@ static id_t tapa_local_merge_emit(
 // remains an optimization inside the original MERGE path.
 void tapa_shard_local_merge(tapa::istream<TapaProductPacket>& input,
 		tapa::ostream<TapaProductPacket>& output) {
+#ifndef __SYNTHESIS__
+	// TAPA software simulation gives each task a 128 KiB segmented stack.  The
+	// two packet banks occupy about 256 KiB, so keep per-instance CSim storage on
+	// the heap while leaving the synthesized BRAM/URAM declarations unchanged.
+	auto* merge_buffer0 = new TapaMergePacket[kTapaLocalMergeWays]
+		[kTapaMergePacketsPerBank];
+	auto* merge_buffer1 = new TapaMergePacket[kTapaLocalMergeWays]
+		[kTapaMergePacketsPerBank];
+#else
 	TapaMergePacket merge_buffer0[kTapaLocalMergeWays]
 		[kTapaMergePacketsPerBank];
 	TapaMergePacket merge_buffer1[kTapaLocalMergeWays]
 		[kTapaMergePacketsPerBank];
+#endif
 	TapaMergePacketIndex run_start[kTapaRunsPerShard];
 	TapaMergeItemCount run_length[kTapaRunsPerShard];
 	TapaMergePacketIndex next_run_start[kTapaRunsPerShard];
@@ -1590,6 +1603,10 @@ void tapa_shard_local_merge(tapa::istream<TapaProductPacket>& input,
 		boundary[554] = merge_heavy;
 		output.write(boundary);
 	}
+#ifndef __SYNTHESIS__
+	delete[] merge_buffer0;
+	delete[] merge_buffer1;
+#endif
 }
 
 template <int SHARD>
@@ -3843,10 +3860,8 @@ void tapa_adaptive_reduce(tapa::istream<TapaRowHeader>& row_headers,
 				row, expected_products, row_N, dense_base, row_output,
 				&collect_cycles, &merge_reported_products,
 				&merge_protocol_errors, &merge_overflow, &row_nnz);
-			// The streaming global merger has consumed all eight boundaries.  DIRECT
-			// is a one-run special case of the same sorted stream; using this path
-			// avoids the former 8,192-item central packet-store limit on an evil B
-			// row without adding another large memory or a separate crossbar.
+			// The persistent merge fabric consumes all eight source boundaries and
+			// overlaps up to eight rows in independent physical roots.
 			for (int shard = 0; shard < kTapaNumShards; ++shard) {
 #pragma HLS UNROLL
 				row_ended[shard] = true;
@@ -4085,7 +4100,9 @@ void adaptive_hbm_spgemm(
 	// before the central reducer with registered task boundaries.  The shallow
 	// product FIFOs are reducer-local elasticity; they must not absorb the deep
 	// buffering or concentrate another 92 BRAM tiles in the central SLR.
+	tapa::stream<TapaRowHeader, 128> row_headers_raw("row_headers_raw");
 	tapa::stream<TapaRowHeader, 128> row_headers("row_headers");
+	tapa::stream<TapaMergeRowControl, 128> merge_rows("merge_rows");
 	tapa::stream<TapaReaderCommand, 128> command0("command0");
 	tapa::stream<TapaReaderCommand, 128> command1("command1");
 	tapa::stream<TapaReaderCommand, 128> command2("command2");
@@ -4154,9 +4171,10 @@ void adaptive_hbm_spgemm(
 
 	tapa::task()
 		.invoke(tapa_dispatch_rows, task_words, row_task_ptr, route,
-			M, N, force_mode, row_headers,
+			M, N, force_mode, row_headers_raw,
 			command0, command1, command2, command3,
 			command4, command5, command6, command7)
+		.invoke(tapa_merge_control_fork, row_headers_raw, row_headers, merge_rows)
 		.invoke(tapa_b_reader_fetch, B0, B0_beats, command0, raw_beat0)
 		.invoke(tapa_b_reader_fetch, B1, B1_beats, command1, raw_beat1)
 		.invoke(tapa_b_reader_fetch, B2, B2_beats, command2, raw_beat2)
@@ -4225,7 +4243,7 @@ void adaptive_hbm_spgemm(
 		TAPA_INVOKE_FLEX_FILTER(2) TAPA_INVOKE_FLEX_FILTER(3)
 		TAPA_INVOKE_FLEX_FILTER(4) TAPA_INVOKE_FLEX_FILTER(5)
 		TAPA_INVOKE_FLEX_FILTER(6) TAPA_INVOKE_FLEX_FILTER(7)
-		.invoke(tapa_merge_ordered_select,
+		.invoke(tapa_merge_ordered_select, merge_rows,
 			merge_reduced[0], merge_reduced[1], merge_reduced[2], merge_reduced[3],
 			merge_reduced[4], merge_reduced[5], merge_reduced[6], merge_reduced[7],
 			merge_sparse)
@@ -4265,7 +4283,9 @@ void adaptive_hbm_spgemm_commanded(
 	// its dispatcher consumes a list and emits one uninterrupted row stream.
 	// This keeps the large MERGE/DENSE memories single-instanced and avoids the
 	// timing/resource failure mode seen when complete reducers were duplicated.
+	tapa::stream<TapaRowHeader, 128> row_headers_raw("row_headers_raw");
 	tapa::stream<TapaRowHeader, 128> row_headers("row_headers");
+	tapa::stream<TapaMergeRowControl, 128> merge_rows("merge_rows");
 	tapa::stream<TapaReaderCommand, 128> command0("command0");
 	tapa::stream<TapaReaderCommand, 128> command1("command1");
 	tapa::stream<TapaReaderCommand, 128> command2("command2");
@@ -4332,8 +4352,9 @@ void adaptive_hbm_spgemm_commanded(
 	tapa::task()
 		.invoke(tapa_dispatch_commands, tile_commands,
 			task_words, row_task_ptr, route, command_count, force_mode,
-			row_headers, command0, command1, command2, command3,
+			row_headers_raw, command0, command1, command2, command3,
 			command4, command5, command6, command7)
+		.invoke(tapa_merge_control_fork, row_headers_raw, row_headers, merge_rows)
 		.invoke(tapa_b_reader_fetch, B0, B0_beats, command0, raw_beat0)
 		.invoke(tapa_b_reader_fetch, B1, B1_beats, command1, raw_beat1)
 		.invoke(tapa_b_reader_fetch, B2, B2_beats, command2, raw_beat2)
@@ -4402,7 +4423,7 @@ void adaptive_hbm_spgemm_commanded(
 		TAPA_INVOKE_FLEX_FILTER(2) TAPA_INVOKE_FLEX_FILTER(3)
 		TAPA_INVOKE_FLEX_FILTER(4) TAPA_INVOKE_FLEX_FILTER(5)
 		TAPA_INVOKE_FLEX_FILTER(6) TAPA_INVOKE_FLEX_FILTER(7)
-		.invoke(tapa_merge_ordered_select,
+		.invoke(tapa_merge_ordered_select, merge_rows,
 			merge_reduced[0], merge_reduced[1], merge_reduced[2], merge_reduced[3],
 			merge_reduced[4], merge_reduced[5], merge_reduced[6], merge_reduced[7],
 			merge_sparse)

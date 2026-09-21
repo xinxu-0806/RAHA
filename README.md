@@ -1,4 +1,4 @@
-# Hybrid SpGEMM: current unified-real-HBM checkpoint
+# Hybrid SpGEMM: v80 timing-closed 125 MHz checkpoint
 
 This repository intentionally contains only the active U280/TAPA design, not
 historical implementations, generated HLS/Vivado projects, matrices, or FPGA
@@ -12,10 +12,14 @@ remains a single unified kernel: eight HBM B-channels feed the shared allocator,
 the MERGE forward tree or DENSE dual-context accumulator, then the common
 four-port CSR writer.  No external DMSA kernel is a selectable path.
 
-The current v12 candidate retains all eight HBM channels and the full MERGE and
-DENSE paths.  Its only pending physical experiment is shallower elastic FIFO
-depths, intended to reduce CLB/SLL placement pressure without changing the
-algorithm or Host-visible behavior.
+The current v80 checkpoint retains all eight HBM channels and the full MERGE
+and DENSE paths.  It closes 125 MHz timing on U280 with the `0/3/5` local-MERGE
+SLR layout and has passed the board correctness campaigns.  The v80 repair
+ensures the heavy `source_pack4` path commits its terminal/EOR state before the
+next blocking input read, eliminating the heavy-to-normal transition stall.
+
+Exact implementation provenance, hashes, and the reproduction order are in
+[`V80_125MHZ.md`](V80_125MHZ.md).
 
 ## Source map
 
@@ -44,11 +48,12 @@ algorithm or Host-visible behavior.
 
 | File | Responsibility |
 | --- | --- |
-| `src/u280_unified_real_hbm_140_plramstats.cfg` | U280 HBM bank mapping and 140 MHz clock target. |
+| `src/u280_unified_real_hbm_v17_embedded_cmd_125.cfg` | Board-verified U280 HBM/PLRAM mapping and 125 MHz clock target. |
 | `tools/run_adaptive_hbm_unified_real_hbm_tapa_csim.sh` | Kernel CSim gate. |
 | `tools/run_adaptive_hbm_unified_real_hbm_tapa_compile.sh` | Exports the TAPA kernel to an XO. |
 | `tools/build_adaptive_hbm_unified_real_host.sh` | Builds the CPU/XRT Host executable. |
-| `tools/link_adaptive_hbm_unified_real_hbm_140_slr314.sh` | Vitis link with the 3/1/4 local-MERGE SLR placement. |
+| `tools/build_adaptive_hbm_unified_real_v80_xo.sh` | Exports the v80 XO with the verified HLS settings. |
+| `tools/link_adaptive_hbm_unified_real_v80_125.sh` | Vitis link with the timing-closing 0/3/5 local-MERGE SLR placement. |
 | `tools/place_tapa_local_merge_balanced_slr_20260828.tcl`, `tools/capture_adaptive_hbm_postplace_diagnostics_20260828.tcl` | SLR constraints and the post-place congestion/timing gate. |
 | `tools/run_unified_real_hbm_paper10_board_20260904.sh` | Frozen ten-matrix, ten-repetition board measurement after timing closes. |
 
@@ -122,9 +127,9 @@ flowchart LR
    Point `tools/tapa_local` in the scripts to a local TAPA installation; it is
    deliberately not versioned.
 2. Run `tools/run_adaptive_hbm_unified_real_hbm_tapa_csim.sh`.
-3. Build the XO with `tools/run_adaptive_hbm_unified_real_hbm_tapa_compile.sh`.
-4. Link with `tools/link_adaptive_hbm_unified_real_hbm_140_slr314.sh` and use
-   its post-place reports as a congestion gate before routing.
+3. Build the XO with `tools/build_adaptive_hbm_unified_real_v80_xo.sh`.
+4. Link with `tools/link_adaptive_hbm_unified_real_v80_125.sh` and use its
+   post-place reports as a congestion gate before routing.
 5. Build the Host using `tools/build_adaptive_hbm_unified_real_host.sh`, then
    run the frozen paper-10 board script after a timing-clean xclbin exists.
 

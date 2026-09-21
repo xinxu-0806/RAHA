@@ -13,10 +13,30 @@
 // keyed carry, dual DENSE contexts and four-port output tasks remain unchanged.
 #include "../unified_adaptive_full_output/adaptive_hbm_unified_adaptive_full_output_tapa.cpp"
 
+#ifndef __SYNTHESIS__
+#include <cstdlib>
+#include <iostream>
+#endif
+
 namespace {
 
 using UnifiedRealProductPacket = TapaProductPacket;
 using UnifiedRealRawPacket = TapaBReaderRawPacket;
+
+static ap_uint<64> unified_real_product_item(
+		const UnifiedRealProductPacket& packet, ap_uint<3> lane) {
+#pragma HLS INLINE
+	switch ((unsigned)lane) {
+	case 0: return packet.range(63, 0);
+	case 1: return packet.range(127, 64);
+	case 2: return packet.range(191, 128);
+	case 3: return packet.range(255, 192);
+	case 4: return packet.range(319, 256);
+	case 5: return packet.range(383, 320);
+	case 6: return packet.range(447, 384);
+	default: return packet.range(511, 448);
+	}
+}
 
 // One token is broadcast once per physical output fragment to each reader.
 // The reader obtains its own shard-local descriptor count/list from the tail
@@ -39,7 +59,10 @@ void unified_real_completion_to_scheduler(
 		tapa::ostream<MergeAllocator8EorToken>& allocator_output) {
 	bool done = false;
 	while (!done) {
-#pragma HLS PIPELINE II=1
+		// A completion is allocator ownership transfer, not bulk data.  Keep the
+		// input read and EOR output in one sequential transaction; a depth-2
+		// pipeline can accept the token while suppressing its one-cycle output.
+#pragma HLS PIPELINE off
 		const CompletionToken token = input.read();
 		MergeAllocator8EorToken eor = 0;
 		if (token[64]) eor[64] = 1;
@@ -138,7 +161,16 @@ void unified_real_dispatch_issue(
 	ap_uint<16> sequence = 0;
 	bool done = false;
 	while (!done) {
-		const MergeAllocator8DispatchToken dispatch_token = dispatch_input.read();
+		// This loop is pipelined by HLS.  A blocking read at the pipeline
+		// entrance turns an empty input FIFO into a global clock enable: when
+		// both physical DENSE slots are occupied, the scheduler intentionally
+		// withholds the next dispatch until a completion returns, but the two
+		// accepted dispatches can still be in this pipeline.  Freezing here then
+		// prevents those dispatches from ever reaching the readers, so no EOR
+		// can release a slot.  Insert a bubble instead and let all accepted work
+		// drain through the geometry read and broadcast stages.
+		MergeAllocator8DispatchToken dispatch_token;
+		if (!dispatch_input.try_read(dispatch_token)) continue;
 		if (dispatch_token[128]) {
 			UnifiedSourceDispatchToken source_terminal = 0;
 			source_terminal[144] = 1;
@@ -402,6 +434,11 @@ void unified_real_postlocal_adapter(
 			merge_output.write(merge_terminal);
 			dense_output.write(unified_full_dense_source_end());
 			heavy_output.write(unified_full_dense_source_end());
+#ifndef __SYNTHESIS__
+			if (std::getenv("UNIFIED_REAL_CSIM_TRACE") != nullptr)
+				std::cerr << "CSIM_POSTLOCAL_TERMINAL source="
+					<< (unsigned)source_index << std::endl;
+#endif
 			done = true;
 			continue;
 		}
@@ -451,7 +488,7 @@ void unified_real_postlocal_adapter(
 #pragma HLS PIPELINE II=1
 				if (lane >= count) continue;
 				const ap_uint<64> numerical
-					= packet.range(lane * 64 + 63, lane * 64);
+					= unified_real_product_item(packet, lane);
 				if (dense || heavy) {
 					UnifiedFullDenseSourceToken token = 0;
 					token.range(63, 0) = numerical;
@@ -499,6 +536,13 @@ void unified_real_postlocal_adapter(
 			routed.range(131, 129) = target_leaf;
 			merge_output.write(routed);
 		}
+#ifndef __SYNTHESIS__
+		if (std::getenv("UNIFIED_REAL_CSIM_TRACE") != nullptr)
+			std::cerr << "CSIM_POSTLOCAL_ROW_DONE source="
+				<< (unsigned)source_index << " row=" << (unsigned)row
+				<< " active=" << active << " padding=" << padding
+				<< std::endl;
+#endif
 	}
 }
 
@@ -559,7 +603,9 @@ void adaptive_hbm_unified_real_hbm_tapa(
 	tapa::streams<UnifiedRealRawPacket, 8, 8>
 		raw_packets("raw_packets");
 	tapa::streams<UnifiedRealProductPacket, 8, 8> products("products");
-	tapa::streams<UnifiedRealProductPacket, 8, 8> local_products("local_products");
+	tapa::streams<UnifiedRealProductPacket, 8, 8>
+		shard_products("shard_products");
+	tapa::streams<UnifiedRealProductPacket, 8, 4> local_products("local_products");
 	tapa::streams<UnifiedRoutedLeafToken, 8, 4> routed_sources("routed_sources");
 	tapa::streams<UnifiedFullDenseSourceToken, 8, 4> dense_sources("dense_sources");
 	tapa::streams<UnifiedFullDenseSourceToken, 8, 4> heavy_sources("heavy_sources");
@@ -567,9 +613,14 @@ void adaptive_hbm_unified_real_hbm_tapa(
 	tapa::streams<UnifiedHeavyVector4Token, 4, 4> heavy_vector_stage0("heavy_vector_stage0");
 	tapa::streams<UnifiedHeavyVector4Token, 2, 4> heavy_vector_stage1("heavy_vector_stage1");
 	tapa::stream<UnifiedHeavyVector4Token, 4> heavy_vector_root("heavy_vector_root");
-	tapa::streams<UnifiedRoutedLeafToken, 8, 4> crossbar_stage0("crossbar_stage0");
-	tapa::streams<UnifiedRoutedLeafToken, 8, 4> crossbar_stage1("crossbar_stage1");
-	tapa::streams<UnifiedRoutedLeafToken, 8, 4> crossbar_stage2("crossbar_stage2");
+	tapa::streams<MergeForwardTree8Token, 8, 4> routed_source0("routed_source0");
+	tapa::streams<MergeForwardTree8Token, 8, 4> routed_source1("routed_source1");
+	tapa::streams<MergeForwardTree8Token, 8, 4> routed_source2("routed_source2");
+	tapa::streams<MergeForwardTree8Token, 8, 4> routed_source3("routed_source3");
+	tapa::streams<MergeForwardTree8Token, 8, 4> routed_source4("routed_source4");
+	tapa::streams<MergeForwardTree8Token, 8, 4> routed_source5("routed_source5");
+	tapa::streams<MergeForwardTree8Token, 8, 4> routed_source6("routed_source6");
+	tapa::streams<MergeForwardTree8Token, 8, 4> routed_source7("routed_source7");
 	tapa::streams<MergeForwardTree8Token, 8, 4> memory_to_leaf("memory_to_leaf");
 
 	tapa::streams<MergeForwardTree8Token, 8, 4> leaf_up("leaf_up");
@@ -580,6 +631,11 @@ void adaptive_hbm_unified_real_hbm_tapa(
 	tapa::streams<MergeForwardTree8Token, 2, 4> level2_exit("level2_exit");
 	tapa::stream<MergeForwardTree8Token, 4> root_exit("root_exit");
 	tapa::stream<MergeForwardTree8Token, 4> root_up("root_up");
+	tapa::streams<MergeForwardTree8FixedPairToken, 4, 16>
+		level1_fixed_pair("level1_fixed_pair");
+	tapa::streams<MergeForwardTree8FixedPairToken, 2, 16>
+		level2_fixed_pair("level2_fixed_pair");
+	tapa::stream<MergeForwardTree8FixedPairToken, 16> root_fixed_pair("root_fixed_pair");
 	tapa::streams<BaseToken, 15, 4> merge_bases("merge_bases");
 	tapa::streams<BaseToken, 2, 4> dense_bases("dense_bases");
 	tapa::stream<BaseToken, 4> heavy_base("heavy_base");
@@ -650,11 +706,13 @@ void adaptive_hbm_unified_real_hbm_tapa(
 #define UNIFIED_REAL_FRONTEND(S, MEMORY, BEATS) \
 		.invoke(unified_real_b_reader_fetch_embedded, MEMORY, BEATS, \
 			fragment_count, reader_dispatches[S], raw_packets[S]) \
-		.invoke(tapa_b_reader_scale, raw_packets[S], \
-			products[S]) \
-		.invoke(tapa_shard_local_merge, products[S], \
-			local_products[S]) \
-		.invoke(unified_real_postlocal_adapter, local_products[S], S, \
+			.invoke(tapa_b_reader_scale, raw_packets[S], \
+				products[S]) \
+			.invoke(tapa_shard_local_merge, products[S], \
+				shard_products[S]) \
+			.invoke(tapa_product_register_slice, shard_products[S], \
+				local_products[S]) \
+			.invoke(unified_real_postlocal_adapter, local_products[S], S, \
 			source_dispatches[S], routed_sources[S], dense_sources[S], \
 			heavy_sources[S])
 		UNIFIED_REAL_FRONTEND(0, B0, B0_beats)
@@ -692,42 +750,68 @@ void adaptive_hbm_unified_real_hbm_tapa(
 			heavy_vector_stage0[3], heavy_vector_stage1[1])
 		.invoke(unified_full_heavy_merge4, heavy_vector_stage1[0],
 			heavy_vector_stage1[1], heavy_vector_root)
-		// The port order is exactly the prior 8-wide stage's four pairs.
-		.invoke(unified_allocator_crossbar_switch2, routed_sources[0], routed_sources[4], 2, crossbar_stage0[0], crossbar_stage0[4])
-		.invoke(unified_allocator_crossbar_switch2, routed_sources[1], routed_sources[5], 2, crossbar_stage0[1], crossbar_stage0[5])
-		.invoke(unified_allocator_crossbar_switch2, routed_sources[2], routed_sources[6], 2, crossbar_stage0[2], crossbar_stage0[6])
-		.invoke(unified_allocator_crossbar_switch2, routed_sources[3], routed_sources[7], 2, crossbar_stage0[3], crossbar_stage0[7])
-		.invoke(unified_allocator_crossbar_switch2, crossbar_stage0[0], crossbar_stage0[2], 1, crossbar_stage1[0], crossbar_stage1[2])
-		.invoke(unified_allocator_crossbar_switch2, crossbar_stage0[1], crossbar_stage0[3], 1, crossbar_stage1[1], crossbar_stage1[3])
-		.invoke(unified_allocator_crossbar_switch2, crossbar_stage0[4], crossbar_stage0[6], 1, crossbar_stage1[4], crossbar_stage1[6])
-		.invoke(unified_allocator_crossbar_switch2, crossbar_stage0[5], crossbar_stage0[7], 1, crossbar_stage1[5], crossbar_stage1[7])
-		.invoke(unified_allocator_crossbar_switch2, crossbar_stage1[0], crossbar_stage1[1], 0, crossbar_stage2[0], crossbar_stage2[1])
-		.invoke(unified_allocator_crossbar_switch2, crossbar_stage1[2], crossbar_stage1[3], 0, crossbar_stage2[2], crossbar_stage2[3])
-		.invoke(unified_allocator_crossbar_switch2, crossbar_stage1[4], crossbar_stage1[5], 0, crossbar_stage2[4], crossbar_stage2[5])
-		.invoke(unified_allocator_crossbar_switch2, crossbar_stage1[6], crossbar_stage1[7], 0, crossbar_stage2[6], crossbar_stage2[7])
-		.invoke(unified_allocator_crossbar_finish8,
-			crossbar_stage2[0], crossbar_stage2[1], crossbar_stage2[2],
-			crossbar_stage2[3], crossbar_stage2[4], crossbar_stage2[5],
-			crossbar_stage2[6], crossbar_stage2[7], memory_to_leaf[0],
-			memory_to_leaf[1], memory_to_leaf[2], memory_to_leaf[3],
-			memory_to_leaf[4], memory_to_leaf[5], memory_to_leaf[6],
-			memory_to_leaf[7])
-		.invoke<tapa::join, 8>(merge_forward_tree8_leaf,
+			// Keep all eight local-merge streams independent until the leaf.  Each
+			// source can now commit one item per cycle without pair-router HOL.
+#define UNIFIED_REAL_SOURCE_ROUTER(S) \
+			.invoke(unified_allocator_source_router1, routed_sources[S], \
+				routed_source##S[0], routed_source##S[1], \
+				routed_source##S[2], routed_source##S[3], \
+				routed_source##S[4], routed_source##S[5], \
+				routed_source##S[6], routed_source##S[7])
+			UNIFIED_REAL_SOURCE_ROUTER(0)
+			UNIFIED_REAL_SOURCE_ROUTER(1)
+			UNIFIED_REAL_SOURCE_ROUTER(2)
+			UNIFIED_REAL_SOURCE_ROUTER(3)
+			UNIFIED_REAL_SOURCE_ROUTER(4)
+			UNIFIED_REAL_SOURCE_ROUTER(5)
+			UNIFIED_REAL_SOURCE_ROUTER(6)
+			UNIFIED_REAL_SOURCE_ROUTER(7)
+#undef UNIFIED_REAL_SOURCE_ROUTER
+#define UNIFIED_REAL_LEAF_MUX(LEAF) \
+			.invoke(unified_allocator_leaf_mux8, \
+				routed_source0[LEAF], routed_source1[LEAF], \
+				routed_source2[LEAF], routed_source3[LEAF], \
+				routed_source4[LEAF], routed_source5[LEAF], \
+				routed_source6[LEAF], routed_source7[LEAF], memory_to_leaf[LEAF])
+			UNIFIED_REAL_LEAF_MUX(0)
+			UNIFIED_REAL_LEAF_MUX(1)
+			UNIFIED_REAL_LEAF_MUX(2)
+			UNIFIED_REAL_LEAF_MUX(3)
+			UNIFIED_REAL_LEAF_MUX(4)
+			UNIFIED_REAL_LEAF_MUX(5)
+			UNIFIED_REAL_LEAF_MUX(6)
+			UNIFIED_REAL_LEAF_MUX(7)
+#undef UNIFIED_REAL_LEAF_MUX
+			.invoke<tapa::join, 8>(merge_forward_tree8_leaf,
 			memory_to_leaf, leaf_exit, leaf_up)
-		.invoke(merge_forward_tree8_node, leaf_up[0], leaf_up[1], 1,
-			level1_exit[0], level1_up[0])
-		.invoke(merge_forward_tree8_node, leaf_up[2], leaf_up[3], 1,
-			level1_exit[1], level1_up[1])
-		.invoke(merge_forward_tree8_node, leaf_up[4], leaf_up[5], 1,
-			level1_exit[2], level1_up[2])
-		.invoke(merge_forward_tree8_node, leaf_up[6], leaf_up[7], 1,
-			level1_exit[3], level1_up[3])
-		.invoke(merge_forward_tree8_node, level1_up[0], level1_up[1], 2,
-			level2_exit[0], level2_up[0])
-		.invoke(merge_forward_tree8_node, level1_up[2], level1_up[3], 2,
-			level2_exit[1], level2_up[1])
-		.invoke(merge_forward_tree8_node, level2_up[0], level2_up[1], 3,
-			root_exit, root_up)
+			.invoke(merge_forward_tree8_match_fixed,
+				leaf_up[0], leaf_up[1], level1_fixed_pair[0])
+			.invoke(merge_forward_tree8_reduce_fixed,
+				level1_fixed_pair[0], 1, level1_exit[0], level1_up[0])
+			.invoke(merge_forward_tree8_match_fixed,
+				leaf_up[2], leaf_up[3], level1_fixed_pair[1])
+			.invoke(merge_forward_tree8_reduce_fixed,
+				level1_fixed_pair[1], 1, level1_exit[1], level1_up[1])
+			.invoke(merge_forward_tree8_match_fixed,
+				leaf_up[4], leaf_up[5], level1_fixed_pair[2])
+			.invoke(merge_forward_tree8_reduce_fixed,
+				level1_fixed_pair[2], 1, level1_exit[2], level1_up[2])
+			.invoke(merge_forward_tree8_match_fixed,
+				leaf_up[6], leaf_up[7], level1_fixed_pair[3])
+			.invoke(merge_forward_tree8_reduce_fixed,
+				level1_fixed_pair[3], 1, level1_exit[3], level1_up[3])
+			.invoke(merge_forward_tree8_match_fixed,
+				level1_up[0], level1_up[1], level2_fixed_pair[0])
+			.invoke(merge_forward_tree8_reduce_fixed,
+				level2_fixed_pair[0], 2, level2_exit[0], level2_up[0])
+			.invoke(merge_forward_tree8_match_fixed,
+				level1_up[2], level1_up[3], level2_fixed_pair[1])
+			.invoke(merge_forward_tree8_reduce_fixed,
+				level2_fixed_pair[1], 2, level2_exit[1], level2_up[1])
+			.invoke(merge_forward_tree8_match_fixed,
+				level2_up[0], level2_up[1], root_fixed_pair)
+			.invoke(merge_forward_tree8_reduce_fixed,
+				root_fixed_pair, 3, root_exit, root_up)
 		.invoke(merge_forward_tree8_drain, root_up)
 		.invoke(unified_full_dense_pack8,
 			dense_sources[0], dense_sources[1], dense_sources[2], dense_sources[3],
