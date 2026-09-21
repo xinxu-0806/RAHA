@@ -28,7 +28,7 @@
 #include "adaptive_light_selector.h"
 #include "adaptive_route_model.h"
 #include "adaptive_hbm/adaptive_hbm_route_word.h"
-#include "host_device_utils.h"
+#include "device_utils.h"
 
 namespace {
 

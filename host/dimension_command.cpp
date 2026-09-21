@@ -3,10 +3,10 @@
 // Market loader, selector, capacity splitter, verifier, and wire ABI here.
 #define ADAPT_RUNTIME_WINDOW_COLUMNS 1
 #define main adaptive_scalable_legacy_main
-#include "host_adaptive_hbm_spgemm_scalable.cpp"
+#include "matrix_packer.cpp"
 #undef main
 #undef ADAPT_RUNTIME_WINDOW_COLUMNS
-#include "rowpersistent_selector_policy_robust_v3_generated.h"
+#include "selector_policy.h"
 
 namespace {
 

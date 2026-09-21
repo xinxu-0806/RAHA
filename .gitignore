@@ -1,7 +1,5 @@
 # Generated FPGA implementation products and local tool state
 build/
-u280/
-checkpoints/
 .Xil/
 .ipcache/
 .local/
@@ -16,10 +14,10 @@ work.out/
 **/__pycache__/
 *.pyc
 *.mtx
+!data/sample.mtx
 *.pdf
 *.bin
-data/
 logs/
 projects/
 cosim_work/
-tools/tapa_local/
+.DS_Store

@@ -1,136 +1,114 @@
-# Hybrid SpGEMM: v80 timing-closed 125 MHz checkpoint
+# Hybrid SpGEMM
 
-This repository intentionally contains only the active U280/TAPA design, not
-historical implementations, generated HLS/Vivado projects, matrices, or FPGA
-bitstreams.
+Hybrid SpGEMM is an HBM-based FPGA accelerator for sparse matrix-matrix
+multiplication. It selects a streaming merge path or a dense-accumulation path
+for each output row, then executes both paths in one unified FPGA kernel.
 
-## Design boundary
+This repository contains the XRT host application, TAPA kernel, a small Matrix
+Market input, and reproducible flows for C++ simulation, HLS synthesis,
+bitstream generation, and execution on a Xilinx Alveo U280.
 
-The Host exposes three modes: `merge-only`, `dense-only`, and `adaptive`.
-In adaptive mode it chooses MERGE or DENSE for each output row.  The FPGA
-remains a single unified kernel: eight HBM B-channels feed the shared allocator,
-the MERGE forward tree or DENSE dual-context accumulator, then the common
-four-port CSR writer.  No external DMSA kernel is a selectable path.
+## Requirements
 
-The current v80 checkpoint retains all eight HBM channels and the full MERGE
-and DENSE paths.  It closes 125 MHz timing on U280 with the `0/3/5` local-MERGE
-SLR layout and has passed the board correctness campaigns.  The v80 repair
-ensures the heavy `source_pack4` path commits its terminal/EOR state before the
-next blocking input read, eliminating the heavy-to-normal transition stall.
+- [TAPA](https://github.com/UCLA-VAST/tapa)
+- Xilinx Vitis/Vivado 2022.2
+- Xilinx Runtime (XRT)
+- U280 platform: `xilinx_u280_gen3x16_xdma_1_202211_1`
+- A C++17 compiler and Python 3
 
-Exact implementation provenance, hashes, and the reproduction order are in
-[`V80_125MHZ.md`](V80_125MHZ.md).
+Source the Vitis and XRT setup scripts before building. If TAPA is not already
+on `PATH`, set `TAPA_ROOT` to the installation prefix that contains `bin/tapa`.
+The platform name may be replaced by an `.xpfm` path through `PLATFORM`.
 
-## Source map
+## Quick start
 
-### Host code (CPU/XRT)
-
-| File | Responsibility |
-| --- | --- |
-| `src/host_adaptive_hbm_unified_real.cpp` | Host entry point for this kernel. |
-| `src/host_adaptive_hbm_spgemm_dim_commanded.cpp` | Builds the one-invocation fragment command list, retaining each complete logical-row identity. |
-| `src/host_adaptive_hbm_spgemm_scalable.cpp` | Matrix loading, selection, eight-channel B packing, XRT launch, result collection, FP32 checking, and kernel-time measurement. |
-| `src/adaptive_light_selector.h`, `src/adaptive_route_model.h`, `src/rowpersistent_selector_policy_robust_v3_generated.h` | Lightweight row-feature/cost-model policy for `MERGE`, `DENSE`, and adaptive row routes. |
-| `src/adaptive_hbm/adaptive_hbm_route_word.h`, `src/host_device_utils.h` | Host/kernel route ABI and XRT helpers. |
-
-### FPGA kernel code (TAPA/HLS)
-
-| File or directory | Responsibility |
-| --- | --- |
-| `src/adaptive_hbm_tapa/experimental/unified_real_hbm/adaptive_hbm_unified_real_hbm_tapa.cpp` | **Kernel Top**: consumes all commands in one launch, drives eight HBM B channels, routes each row into MERGE or DENSE, and connects the common output network. |
-| `src/adaptive_hbm_tapa/experimental/unified_real_hbm/*.h` | Top-level ABI. The two `*_tb.cpp` files are the current CSim tests. |
-| `src/adaptive_hbm_tapa/adaptive_hbm_tapa_scalable.{h,cpp}` and `adaptive_hbm_tapa_merge_fabric.hpp` | Production reader, B scaling, channel-local merge, and stream/token definitions. |
-| `experimental/merge_allocator8`, `merge_forward_tree8`, `merge15_packetmeta4` | MERGE path: row allocator, 8-way forward tree, and four-port packetized CSR output. |
-| `experimental/segmented8_shared`, `merge_keyed_carry8`, `unified_dense_dual_context` | DENSE path: pre-bank segmented reduction, cross-packet duplicate carry, banked dual-context accumulation, extraction, and writeback. |
-| `experimental/unified_adaptive_datapath`, `unified_allocator_merge_output`, `unified_adaptive_full_output` | Integration layers that assemble the two paths into one routed, ordered-output graph. |
-
-### Build and implementation files
-
-| File | Responsibility |
-| --- | --- |
-| `src/u280_unified_real_hbm_v17_embedded_cmd_125.cfg` | Board-verified U280 HBM/PLRAM mapping and 125 MHz clock target. |
-| `tools/run_adaptive_hbm_unified_real_hbm_tapa_csim.sh` | Kernel CSim gate. |
-| `tools/run_adaptive_hbm_unified_real_hbm_tapa_compile.sh` | Exports the TAPA kernel to an XO. |
-| `tools/build_adaptive_hbm_unified_real_host.sh` | Builds the CPU/XRT Host executable. |
-| `tools/build_adaptive_hbm_unified_real_v80_xo.sh` | Exports the v80 XO with the verified HLS settings. |
-| `tools/link_adaptive_hbm_unified_real_v80_125.sh` | Vitis link with the timing-closing 0/3/5 local-MERGE SLR placement. |
-| `tools/place_tapa_local_merge_balanced_slr_20260828.tcl`, `tools/capture_adaptive_hbm_postplace_diagnostics_20260828.tcl` | SLR constraints and the post-place congestion/timing gate. |
-| `tools/run_unified_real_hbm_paper10_board_20260904.sh` | Frozen ten-matrix, ten-repetition board measurement after timing closes. |
-
-### Host–FPGA architecture
-
-```mermaid
-flowchart LR
-  subgraph HOST[Host CPU / XRT]
-    A[Read A and B\nMatrixMarket]
-    P[Row profiler\nproducts / span / runs]
-    S{Host-visible mode}
-    MO[MERGE-only]
-    DO[DENSE-only]
-    AD[Adaptive\nper-row MERGE or DENSE]
-    C[Build fragment commands\nroute, logical-row ID, geometry]
-    PK[Pack B into 8 HBM channels]
-    XRT[Allocate BOs and launch\none unified kernel]
-    COL[Collect 4 output ports\nreassemble / validate FP32\nreport kernel time]
-  end
-
-  A --> P --> S
-  S --> MO --> C
-  S --> DO --> C
-  S --> AD --> C
-  A --> PK
-  C --> XRT
-  PK --> XRT
-
-  subgraph FPGA[U280 FPGA : one unified TAPA kernel]
-    CMD[Command reader + allocator\nall fragments consumed internally]
-    subgraph HBM[8 HBM B channels]
-      R0[Channel 0]
-      R1[Channel 1]
-      R2[Channel 2]
-      R3[Channel 3]
-      R4[Channel 4]
-      R5[Channel 5]
-      R6[Channel 6]
-      R7[Channel 7]
-    end
-    LOC[8 channel-local merge stages]
-    RT{Row route}
-    subgraph MP[MERGE path]
-      MT[Allocator / forward tree\nkeyed carry]
-    end
-    subgraph DP[DENSE path]
-      SEG[8-wide segmented reduction]
-      ACC[Banked dual-context\naccumulator]
-      EXT[Extract / writeback]
-    end
-    OUT[Shared four-port CSR writer\ncompletion + statistics]
-  end
-
-  XRT --> CMD
-  XRT --> R0 & R1 & R2 & R3 & R4 & R5 & R6 & R7
-  R0 & R1 & R2 & R3 & R4 & R5 & R6 & R7 --> LOC --> RT
-  CMD --> RT
-  RT -->|MERGE| MT --> OUT
-  RT -->|DENSE| SEG --> ACC --> EXT --> OUT
-  OUT --> COL
-
-  classDef host fill:#e8f1ff,stroke:#3568a8,color:#111;
-  classDef fpga fill:#edfff2,stroke:#3b8a57,color:#111;
-  class A,P,S,MO,DO,AD,C,PK,XRT,COL host;
-  class CMD,R0,R1,R2,R3,R4,R5,R6,R7,LOC,RT,MT,SEG,ACC,EXT,OUT fpga;
+```bash
+make help
+make host
+make dry-run MATRIX=data/sample.mtx
 ```
 
-## Reproduction order
+The dry run exercises matrix loading, row analysis, route selection, and HBM
+packing without programming an FPGA. Results are written to
+`build/results.csv`.
 
-1. Install TAPA, Vitis/Vivado 2022.2, XRT, and the U280 2022.1 platform.
-   Point `tools/tapa_local` in the scripts to a local TAPA installation; it is
-   deliberately not versioned.
-2. Run `tools/run_adaptive_hbm_unified_real_hbm_tapa_csim.sh`.
-3. Build the XO with `tools/build_adaptive_hbm_unified_real_v80_xo.sh`.
-4. Link with `tools/link_adaptive_hbm_unified_real_v80_125.sh` and use its
-   post-place reports as a congestion gate before routing.
-5. Build the Host using `tools/build_adaptive_hbm_unified_real_host.sh`, then
-   run the frozen paper-10 board script after a timing-clean xclbin exists.
+## C++ simulation
 
-Generated outputs are excluded by `.gitignore`.
+```bash
+make csim
+```
+
+The directed TAPA testbench covers mixed MERGE/DENSE routing, long rows,
+multi-fragment rows, and output reconstruction.
+
+## HLS synthesis
+
+```bash
+make xo
+```
+
+The generated FPGA object is written to `build/fpga/hybrid_spgemm.xo`.
+Override `CLOCK_PERIOD`, `JOBS`, or `PLATFORM` when needed.
+
+## Generate the bitstream
+
+```bash
+./run_generate.sh
+# equivalent: make xclbin
+```
+
+This links the kernel at 125 MHz with the released U280 HBM/PLRAM mapping and
+the timing-closing `0/3/5` local-merge SLR placement. The output is
+`build/fpga/hybrid_spgemm.xclbin`. A full implementation can take several
+hours.
+
+## Run on the FPGA
+
+```bash
+./run_fpga.sh /path/to/square_matrix.mtx
+```
+
+The default device is `auto`, the default repetition count is 3, and results
+are written to `build/results.csv`. These can be changed without editing a
+script:
+
+```bash
+DEVICE=0000:17:00.1 REPS=10 RESULT=build/my_run.csv \
+  ./run_fpga.sh /path/to/matrix.mtx
+```
+
+The current evaluation protocol computes `A x A`, so the input matrix must be
+square. Matrix Market coordinate files with real, integer, or pattern entries
+are accepted.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `host/` | Matrix loader, adaptive row selector, HBM packer, XRT launcher, and result verifier. |
+| `src/` | TAPA/HLS kernel and the shared Host-kernel route ABI. |
+| `scripts/` | CSim, synthesis, bitstream, board-run, timing, and floorplanning scripts. |
+| `data/` | Small input for smoke testing. Large benchmark matrices are intentionally not versioned. |
+| `hbm_config.ini` | U280 HBM/PLRAM mapping and 125 MHz link configuration. |
+| `docs/V80_125MHZ.md` | Exact hashes, timing values, and provenance for the released checkpoint. |
+
+## Architecture
+
+Eight HBM channels read and locally merge rows of the right-hand matrix. The
+Host assigns each output row to one of two reduction paths:
+
+- **MERGE** uses a work-aware buddy allocator and a parallel forwarding tree
+  for sparse output rows.
+- **DENSE** uses segmented reduction and a banked dual-context accumulator for
+  rows with dense intermediate products.
+
+Both paths feed a shared four-port CSR writer. The Host reassembles fragments,
+checks the FPGA output against a CPU FP32 reference, and reports kernel time.
+
+## Verified checkpoint
+
+The released source corresponds to the timing-closed 125 MHz U280 v80
+checkpoint. Its routed timing is WNS `+0.005 ns` and WHS `+0.006 ns`; generated
+XO, XCLBIN, DCP, log, and matrix files are excluded from Git. See
+[`docs/V80_125MHZ.md`](docs/V80_125MHZ.md) for the artifact hashes and exact
+source provenance.

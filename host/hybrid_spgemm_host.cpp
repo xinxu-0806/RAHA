@@ -5,7 +5,7 @@
 // translation unit can adapt its RPC1 row-major fragments to the new tagged
 // four-port kernel without duplicating those correctness-critical routines.
 #define ADAPT_DIM_HOST_MAIN adaptive_dim_commanded_legacy_main
-#include "host_adaptive_hbm_spgemm_dim_commanded.cpp"
+#include "dimension_command.cpp"
 #undef ADAPT_DIM_HOST_MAIN
 
 namespace {

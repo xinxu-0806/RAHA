@@ -1,0 +1,10 @@
+%%MatrixMarket matrix coordinate real general
+% Small square matrix for host dry-run and board smoke testing.
+4 4 7
+1 1 2.0
+1 3 -1.0
+2 2 3.0
+2 4 1.0
+3 1 4.0
+3 3 5.0
+4 4 6.0
