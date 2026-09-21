@@ -96,8 +96,8 @@ Override `CLOCK_PERIOD`, `JOBS`, or `PLATFORM` when needed.
 # equivalent: make xclbin
 ```
 
-This links the kernel at 125 MHz with the released U280 HBM/PLRAM mapping and
-the timing-closing `0/3/5` local-merge SLR placement. The output is
+This links the kernel with the released U280 HBM/PLRAM mapping and the
+timing-closing `0/3/5` local-merge SLR placement. The output is
 `build/fpga/hybrid_spgemm.xclbin`. A full implementation can take several
 hours.
 
@@ -128,8 +128,8 @@ are accepted.
 | `src/` | TAPA/HLS kernel and the shared Host-kernel route ABI. |
 | `scripts/` | CSim, synthesis, bitstream, board-run, timing, and floorplanning scripts. |
 | `data/` | Small input for smoke testing. Large benchmark matrices are intentionally not versioned. |
-| `hbm_config.ini` | U280 HBM/PLRAM mapping and 125 MHz link configuration. |
-| `docs/V80_125MHZ.md` | Exact hashes, timing values, and provenance for the released checkpoint. |
+| `hbm_config.ini` | U280 HBM/PLRAM mapping and link configuration. |
+| `docs/V80_RELEASE.md` | Exact hashes, timing values, and provenance for the released checkpoint. |
 
 ## Architecture
 
@@ -147,8 +147,8 @@ checks the FPGA output against a CPU FP32 reference, and reports kernel time.
 
 ## Verified checkpoint
 
-The released RAHA source corresponds to the timing-closed 125 MHz U280 v80
+The released RAHA source corresponds to the timing-closed U280 v80
 checkpoint. Its routed timing is WNS `+0.005 ns` and WHS `+0.006 ns`; generated
 XO, XCLBIN, DCP, log, and matrix files are excluded from Git. See
-[`docs/V80_125MHZ.md`](docs/V80_125MHZ.md) for the artifact hashes and exact
+[`docs/V80_RELEASE.md`](docs/V80_RELEASE.md) for the artifact hashes and exact
 source provenance.

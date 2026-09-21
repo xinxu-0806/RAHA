@@ -1,4 +1,4 @@
-# v80 125 MHz release checkpoint
+# v80 release checkpoint
 
 This is the source checkpoint corresponding to the timing-closed U280 v80
 implementation.  It preserves the 1/2/4/8-leaf buddy allocator, seven parallel
@@ -7,7 +7,7 @@ the shared four-port CSR writer.
 
 ## Board-verified implementation
 
-- Target: Xilinx Alveo U280, 125 MHz
+- Target: Xilinx Alveo U280
 - Kernel top: `adaptive_hbm_unified_real_hbm_tapa`
 - SLR shard layout: `0/3/5`
 - Final setup timing: WNS `+0.005 ns`, TNS `0 ns`
@@ -40,6 +40,6 @@ improvements.  They do not change the v80 FPGA datapath.
    implementation can take several hours.
 6. Run `make host`.
 
-The 125 MHz bitstream script selects the released HBM mapping and timing-closing
+The bitstream script selects the released HBM mapping and timing-closing
 `0/3/5` SLR placement. Its output remains under the ignored `build/`
 directory.

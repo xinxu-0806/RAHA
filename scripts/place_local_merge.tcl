@@ -55,7 +55,7 @@ if {[info exists ::env(TAPA_SHARD_LAYOUT)] && $::env(TAPA_SHARD_LAYOUT) eq "1_2_
   set shard_distribution "1/2/5"
 }
 if {[info exists ::env(TAPA_SHARD_LAYOUT)] && $::env(TAPA_SHARD_LAYOUT) eq "0_3_5"} {
-  # The first 125 MHz 1/2/5 placement reduced SLR0 CLB-site occupancy from
+  # The first timing-closure 1/2/5 placement reduced SLR0 CLB-site occupancy from
   # 98.88% to 95.16%, but route_design repeatedly retained one or two node
   # overlaps in four adjacent SLR0 CLBs (CLEM/CLEL_X63Y45..46).  Move the
   # remaining BRAM-heavy shard 3 from SLR0 to SLR1, whose post-place CLB and
