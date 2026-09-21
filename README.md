@@ -35,7 +35,7 @@ improvements reported in the paper:
 
 | Baseline | Kernel/throughput speedup | Energy-efficiency improvement |
 | --- | ---: | ---: |
-| Li et al. | 12.69× | -- |
+| Li et al. (TCAD) | 11.76× | -- |
 | AiSpGEMM | 2.16× | -- |
 | Spaghetti | 1.24× | -- |
 | Intel oneMKL | 4.88× | 35.8× |
