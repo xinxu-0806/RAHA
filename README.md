@@ -14,17 +14,19 @@ kernel.
 
 ## Key ideas
 
-- **Lightweight row analysis:** combines a lower bound on the per-row
-  compression ratio (row CR) with stratified HyperLogLog (HLL) sampling to
-  resolve ambiguous rows without performing symbolic SpGEMM.
-- **Tree-Aligned Subtree Allocation:** assigns each merge row a tree-aligned
-  subtree according to its merge fan-in, reducing idle merge nodes and
-  increasing inter-row parallelism.
-- **Conflict-aware streaming dense accumulation:** locally reduces update
-  streams before accumulation and uses phased accumulation to mitigate
-  loop-carried read-modify-write dependencies.
-- **HBM-oriented unified dataflow:** eight HBM channels generate and locally
-  merge partial products before rows enter their selected accumulation path.
+RAHA's design follows the paper's three contributions:
+
+1. **Lightweight row analysis for low-overhead row-level method selection.**
+   RAHA adapts analysis effort to row-characteristic ambiguity: a row-CR lower
+   bound handles clear cases, while stratified HyperLogLog (HLL) sampling is
+   applied only to rows that require further analysis.
+2. **Tree-Aligned Subtree Allocation for merge rows.** RAHA assigns each row
+   the smallest tree-aligned subtree that accommodates its merge fan-in,
+   reducing idle merge nodes and increasing inter-row parallelism.
+3. **Dependency-decoupled dense accumulation for high-duplication rows.**
+   Packet-local reduction and phased accumulation break loop-carried
+   read-modify-write (RMW) recurrences and sustain high accumulation
+   throughput under high column-index duplication.
 
 ## Evaluation highlights
 
@@ -41,7 +43,7 @@ improvements reported in the paper:
 
 **Keywords:** sparse--sparse matrix multiplication; row-adaptive accumulation;
 high-bandwidth memory; FPGA; row compression ratio; HyperLogLog;
-Tree-Aligned Subtree Allocation; conflict-aware streaming dense accumulator.
+Tree-Aligned Subtree Allocation; dependency-decoupled dense accumulator.
 
 This repository contains the XRT Host application, TAPA kernel, a small Matrix
 Market input, and reproducible flows for C++ simulation, HLS synthesis,
